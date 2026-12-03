@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.6.0.0")]
-[assembly: AssemblyFileVersion("1.6.0.0")]
+[assembly: AssemblyVersion("1.6.1.0")]
+[assembly: AssemblyFileVersion("1.6.1.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.6.0";
+        public const string Number = "1.6.1";
     }
 
     /**
@@ -136,7 +136,7 @@ namespace HueJob
                 if (string.IsNullOrEmpty(url) || !url.StartsWith("https://github.com/HusbandoMax/huejob-printer-helper/", StringComparison.OrdinalIgnoreCase)) continue;
                 best = new Release();
                 best.Version = v.ToString(3);
-                best.Notes = Convert.ToString(Get(r, "body"));
+                best.Notes = Convert.ToString(Get(r, "body")).TrimStart('﻿').Trim();
                 best.Url = url;
                 best.Page = Convert.ToString(Get(r, "html_url"));
                 best.Test = test;
@@ -5140,6 +5140,8 @@ namespace HueJob
         {
             if (updateBusy) return;
             updateBusy = true;
+            // The copy an update replaced may still have been closing when this one started.
+            Updater.CleanUp();
             bool tests = settings.OfferTestBuilds;
             Thread checking = new Thread(delegate ()
             {
