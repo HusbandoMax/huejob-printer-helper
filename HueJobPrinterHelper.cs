@@ -252,7 +252,16 @@ namespace HueJob
         string jobName = "";
         List<string> jobSheet;
         string jobError = "";
+        /** Where the sheet came from: the print's file, or HueJob's saved notes. */
+        string jobSource = "";
         int jobTries;
+        /**
+         * The notes HueJob kept for a printer when its 3MF was downloaded, as swap-sheet
+         * lines, and the name they were saved under; null when there are none or the
+         * helper is not linked. Set by the window.
+         */
+        public delegate List<string> NotesFetcher(string printerId, out string name);
+        public static NotesFetcher SavedNotes;
         DateTime jobTriedAt = DateTime.MinValue;
         bool jobBusy;
         // The AMS: each unit's trays by id, with the fields last reported for each.
@@ -354,6 +363,7 @@ namespace HueJob
                 view.Ams = AmsUnits();
                 view.Sheet = jobSheet == null ? null : SwapSheet.Parse(jobSheet);
                 view.SheetError = jobError;
+                view.SheetSource = jobSource;
                 return view;
             }
         }
@@ -531,6 +541,7 @@ namespace HueJob
                     jobName = task;
                     jobSheet = null;
                     jobError = "";
+                    jobSource = "";
                     jobTries = 0;
                     jobTriedAt = DateTime.MinValue;
                 }
@@ -545,10 +556,13 @@ namespace HueJob
             {
                 List<string> sheet = null;
                 string failure = "";
+                string source = "";
                 try
                 {
-                    sheet = JobReader.Read(Settings, task, file);
-                    if (sheet == null) failure = "This print was not made in HueJob, so it has no swap sheet.";
+                    string looked;
+                    sheet = JobReader.Read(Settings, task, file, out looked);
+                    if (sheet == null) failure = "This print was not made in HueJob, so it has no swap sheet. " + looked;
+                    else source = looked;
                 }
                 catch (Exception e)
                 {
@@ -556,12 +570,32 @@ namespace HueJob
                     while (inner.InnerException != null) inner = inner.InnerException;
                     failure = inner.Message;
                 }
+                // The notes HueJob kept when the 3MF was downloaded, when the print's file has none.
+                if (sheet == null && SavedNotes != null)
+                {
+                    try
+                    {
+                        string name;
+                        List<string> saved = SavedNotes(Settings.Id, out name);
+                        if (saved != null)
+                        {
+                            sheet = saved;
+                            source = "From the swap notes HueJob kept when " + name + " was downloaded (" + failure.TrimEnd('.') + ").";
+                            failure = "";
+                        }
+                    }
+                    catch
+                    {
+                        // No notes to fall back on; the failure stands.
+                    }
+                }
                 lock (gate)
                 {
                     jobBusy = false;
                     if (jobKey != mine) return;
                     jobSheet = sheet;
                     jobError = failure;
+                    jobSource = source;
                     if (sheet == null && failure.StartsWith("This print was not made")) jobTries = 3;
                 }
             });
@@ -933,13 +967,23 @@ namespace HueJob
         public const string Start = "HueJob swap sheet:";
         public const string End = "End of the HueJob swap sheet.";
 
-        /** The swap sheet of the print the printer names, or null when the print has none. */
-        public static List<string> Read(PrinterSettings printer, string task, string file)
+        /**
+         * The swap sheet of the print the printer names, or null when no file of it on
+         * the printer has one; `looked` says which files were read. The printer names
+         * the print by its plate name, which another print may share, so every copy in
+         * every folder is read and the first one with a sheet wins.
+         */
+        public static List<string> Read(PrinterSettings printer, string task, string file, out string looked)
         {
             List<string> wanted = new List<string>();
-            string fileName = file ?? "";
-            int slash = fileName.LastIndexOf('/');
-            if (slash >= 0) fileName = fileName.Substring(slash + 1);
+            List<string> folders = new List<string>();
+            string path = (file ?? "").Replace('\\', '/').Trim();
+            // The path the printer reports, without the storage's own mount point.
+            foreach (string mount in new[] { "/mnt/sdcard", "/sdcard", "sdcard" })
+                if (path.StartsWith(mount, StringComparison.OrdinalIgnoreCase)) path = path.Substring(mount.Length);
+            int slash = path.LastIndexOf('/');
+            string fileName = slash >= 0 ? path.Substring(slash + 1) : path;
+            if (slash > 0) folders.Add(path.Substring(0, slash));
             if (fileName.EndsWith(".3mf", StringComparison.OrdinalIgnoreCase) || fileName.EndsWith(".gcode", StringComparison.OrdinalIgnoreCase))
                 wanted.Add(fileName);
             if (!string.IsNullOrEmpty(task))
@@ -948,21 +992,35 @@ namespace HueJob
                 wanted.Add(task + ".3mf");
                 wanted.Add(task + ".gcode");
             }
+            foreach (string folder in new[] { "/", "/cache", "/model" })
+                if (!folders.Exists(delegate (string f) { return string.Equals(f, folder, StringComparison.OrdinalIgnoreCase); })) folders.Add(folder);
+            List<string> read = new List<string>();
             using (Ftps ftps = new Ftps(printer.Ip, printer.AccessCode))
             {
-                foreach (string folder in new[] { "/", "/cache" })
+                foreach (string folder in folders)
                 {
                     List<string> names = ftps.Names(folder);
                     foreach (string name in wanted)
                     {
                         string found = names.Find(delegate (string n) { return string.Equals(n, name, StringComparison.OrdinalIgnoreCase); });
                         if (found == null) continue;
-                        byte[] bytes = ftps.Get((folder == "/" ? "/" : folder + "/") + found);
-                        return SheetIn(bytes);
+                        string full = (folder.EndsWith("/") ? folder : folder + "/") + found;
+                        if (read.Contains(full)) continue;
+                        read.Add(full);
+                        List<string> sheet = SheetIn(ftps.Get(full));
+                        if (sheet != null)
+                        {
+                            looked = "Read from " + full + " on the printer.";
+                            return sheet;
+                        }
                     }
                 }
             }
-            throw new FileNotFoundException("The print's file is not on the printer, so it cannot be read.");
+            if (read.Count == 0)
+                throw new FileNotFoundException("The print's file is not on the printer, so it cannot be read (looked for " +
+                    string.Join(", ", wanted.ToArray()) + " in " + string.Join(", ", folders.ToArray()) + ").");
+            looked = "No swap sheet in " + string.Join(", ", read.ToArray()) + ".";
+            return null;
         }
 
         /** The sheet in a print file: a .gcode.3mf, or plain G-code. */
@@ -1030,7 +1088,7 @@ namespace HueJob
 
     class PrinterView
     {
-        public string Id, Name, State, File, SheetError;
+        public string Id, Name, State, File, SheetError, SheetSource = "";
         public bool Connected;
         public int Layer, TotalLayers, RemainingMin, Stage, Percent;
         public SwapSheet Sheet;
@@ -2506,6 +2564,7 @@ namespace HueJob
                     : "Reading this print's swap sheet from the printer…", false));
                 return lines;
             }
+            if (view.SheetSource.Length > 0) lines.Add(new KeyValuePair<string, bool>(view.SheetSource, false));
             if (view.State == "PAUSE")
             {
                 SwapPause now = view.Sheet.PauseAt(view.Layer);
@@ -2646,6 +2705,57 @@ namespace HueJob
                     Status = "Could not reach HueJob: " + e.Message;
                 }
             }
+        }
+    }
+
+    /** The swap notes HueJob kept when a 3MF was downloaded, fetched with the helper key. */
+    static class SavedNotes
+    {
+        public static List<string> Fetch(Settings settings, string printerId, out string name)
+        {
+            name = "";
+            if (settings.LocalOnly || string.IsNullOrEmpty(settings.Url) || string.IsNullOrEmpty(settings.Key)) return null;
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(settings.Url.TrimEnd('/') + "/api/huejob/printer/relay/notes");
+            request.Method = "GET";
+            request.Headers["Authorization"] = "Bearer " + settings.Key;
+            request.Timeout = 15000;
+            request.UserAgent = "HueJobPrinterHelper/1.0";
+            string answer;
+            using (WebResponse response = request.GetResponse())
+            using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                answer = reader.ReadToEnd();
+            Dictionary<string, object> reply = new JavaScriptSerializer().DeserializeObject(answer) as Dictionary<string, object>;
+            object all;
+            Dictionary<string, object> notes = reply != null && reply.TryGetValue("notes", out all) ? all as Dictionary<string, object> : null;
+            if (notes == null) return null;
+            object found;
+            if (!notes.TryGetValue(printerId, out found) && !notes.TryGetValue("*", out found)) return null;
+            Dictionary<string, object> chosen = found as Dictionary<string, object>;
+            if (chosen == null) return null;
+            object value;
+            name = chosen.TryGetValue("name", out value) ? Convert.ToString(value) : "the 3MF";
+            // Back into the lines of a swap sheet, which the rest of the helper reads.
+            List<string> lines = new List<string>();
+            lines.Add("Load the AMS before printing:");
+            object load;
+            if (chosen.TryGetValue("load", out load) && load is object[])
+                foreach (object line in (object[])load) lines.Add("  " + Convert.ToString(line));
+            object pauses;
+            if (chosen.TryGetValue("pauses", out pauses) && pauses is object[])
+            {
+                foreach (object p in (object[])pauses)
+                {
+                    Dictionary<string, object> pause = p as Dictionary<string, object>;
+                    if (pause == null) continue;
+                    lines.Add("");
+                    lines.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture, "Pause {0} at {1:0.00} mm (layer {2}):",
+                        Convert.ToInt32(pause["number"]), Convert.ToDouble(pause["z"]), Convert.ToInt32(pause["layer"])));
+                    object pauseLines;
+                    if (pause.TryGetValue("lines", out pauseLines) && pauseLines is object[])
+                        foreach (object line in (object[])pauseLines) lines.Add("  " + Convert.ToString(line));
+                }
+            }
+            return lines;
         }
     }
 
@@ -2909,6 +3019,7 @@ namespace HueJob
             hueJob = new HueJobLink(delegate { return settings; }, Snapshots,
                 delegate (string printer, string command) { commands.Enqueue(new KeyValuePair<string, string>(printer, command)); });
             hueJob.Start();
+            PrinterLink.SavedNotes = delegate (string printerId, out string name) { return SavedNotes.Fetch(settings, printerId, out name); };
             StartLinks();
             RebuildCards();
 
