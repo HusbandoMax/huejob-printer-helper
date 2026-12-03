@@ -554,6 +554,71 @@ namespace HueJob
          * Asks the AMS to read the tag of the spool in a slot, as Bambu Studio's button
          * for it does. False when it could not be sent.
          */
+        /**
+         * Starts a sliced file already on the printer's storage. `mapping` gives, for each of the
+         * project's filaments (index 0 is filament 1), the AMS slot it prints from (0 for AMS 1 slot 1)
+         * or -1 when the plate does not use it. False when it could not be sent.
+         */
+        public bool StartPrint(string fileName, string url, int plate, int[] mapping, bool levelBed)
+        {
+#if !PRINTER_CONTROL
+            return false;
+#else
+            lock (gate)
+            {
+                if (!connected || requestTopic.Length == 0) return false;
+            }
+            try
+            {
+                JavaScriptSerializer json = new JavaScriptSerializer();
+                string task = fileName;
+                foreach (string end in new[] { ".gcode.3mf", ".3mf" })
+                    if (task.EndsWith(end, StringComparison.OrdinalIgnoreCase)) { task = task.Substring(0, task.Length - end.Length); break; }
+                Dictionary<string, object> command = new Dictionary<string, object>();
+                command["sequence_id"] = Convert.ToString(Environment.TickCount & 0xFFFF);
+                command["command"] = "project_file";
+                command["param"] = "Metadata/plate_" + plate + ".gcode";
+                command["project_id"] = "0";
+                command["profile_id"] = "0";
+                command["task_id"] = "0";
+                command["subtask_id"] = "0";
+                command["subtask_name"] = task;
+                command["file"] = fileName;
+                command["url"] = url;
+                command["md5"] = "";
+                command["timelapse"] = false;
+                command["bed_type"] = "auto";
+                command["bed_levelling"] = levelBed;
+                command["bed_leveling"] = levelBed;
+                command["flow_cali"] = false;
+                command["vibration_cali"] = false;
+                command["layer_inspect"] = false;
+                command["use_ams"] = true;
+                command["ams_mapping"] = mapping;
+                Dictionary<string, object> body = new Dictionary<string, object>();
+                body["print"] = command;
+                Write(Packet(0x30, Concat(Str(requestTopic), Encoding.UTF8.GetBytes(json.Serialize(body)))));
+                PauseCodes.Log(string.Format("{0:yyyy-MM-dd HH:mm:ss}\t{1}\tstarted {2} ({3}), plate {4}, slots {5}", DateTime.Now, Settings.Name,
+                    fileName, url, plate, string.Join(",", Array.ConvertAll(mapping, m => m < 0 ? "-" : Convert.ToString(m + 1)))));
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+#endif
+        }
+
+        /** The printer's state word, such as RUNNING or FINISH. */
+        public string State()
+        {
+            lock (gate)
+            {
+                object value;
+                return print.TryGetValue("gcode_state", out value) ? Convert.ToString(value) : "";
+            }
+        }
+
         public bool ReadTag(int unit, int tray)
         {
 #if !PRINTER_CONTROL
@@ -1085,6 +1150,35 @@ namespace HueJob
         public byte[] Get(string path)
         {
             return Transfer("RETR " + path, 400 << 20);
+        }
+
+        /** Writes a file to the printer's storage, reporting progress from 0 to 1. */
+        public void Put(string path, Stream source, Action<double> progress)
+        {
+            string pasv = Send("PASV", 227);
+            int open = pasv.IndexOf('('), close = pasv.IndexOf(')');
+            string[] parts = pasv.Substring(open + 1, close - open - 1).Split(',');
+            int port = int.Parse(parts[4].Trim()) * 256 + int.Parse(parts[5].Trim());
+            using (TcpClient data = Open(host, port))
+            {
+                Send("STOR " + path, 150, 125);
+                using (SslStream stream = Secure(data))
+                {
+                    byte[] buffer = new byte[65536];
+                    long sent = 0, total = Math.Max(1, source.Length);
+                    int count;
+                    while ((count = source.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        stream.Write(buffer, 0, count);
+                        sent += count;
+                        if (progress != null) progress((double)sent / total);
+                    }
+                    stream.Flush();
+                    try { stream.ShutdownAsync().Wait(5000); } catch { }
+                }
+                data.Close();
+            }
+            Expect(226, 250);
         }
 
         public void Dispose()
@@ -1622,6 +1716,207 @@ namespace HueJob
      * with every field the printer sent: printer-SERIAL.json holds the latest of every field (written
      * at most every two seconds) and printer-SERIAL.log every message as it came (kept under 2 MB).
      */
+    /** What a sliced Bambu file (.gcode.3mf) holds: its plates and the filaments each uses. */
+    class SlicedFile
+    {
+        public class Filament
+        {
+            public int Id;
+            public string Colour = "", Type = "";
+        }
+
+        /** Plate number to the filaments it uses. */
+        public readonly SortedDictionary<int, List<Filament>> Plates = new SortedDictionary<int, List<Filament>>();
+        /** The number of filaments in the project, used or not. */
+        public int FilamentCount;
+
+        static string Attr(string tag, string name)
+        {
+            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(tag, "\\b" + name + "=\"([^\"]*)\"");
+            return m.Success ? m.Groups[1].Value : "";
+        }
+
+        public static SlicedFile Read(string path)
+        {
+            SlicedFile sliced = new SlicedFile();
+            using (FileStream file = File.OpenRead(path))
+            using (ZipArchive zip = new ZipArchive(file, ZipArchiveMode.Read))
+            {
+                foreach (ZipArchiveEntry entry in zip.Entries)
+                {
+                    System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(entry.FullName, "^Metadata/plate_(\\d+)\\.gcode$");
+                    if (m.Success) sliced.Plates[int.Parse(m.Groups[1].Value)] = new List<Filament>();
+                }
+                ZipArchiveEntry info = zip.GetEntry("Metadata/slice_info.config");
+                if (info != null)
+                {
+                    string text;
+                    using (StreamReader reader = new StreamReader(info.Open(), Encoding.UTF8)) text = reader.ReadToEnd();
+                    foreach (System.Text.RegularExpressions.Match plate in System.Text.RegularExpressions.Regex.Matches(text, "<plate>(.*?)</plate>", System.Text.RegularExpressions.RegexOptions.Singleline))
+                    {
+                        System.Text.RegularExpressions.Match index = System.Text.RegularExpressions.Regex.Match(plate.Value, "key=\"index\"\\s+value=\"(\\d+)\"");
+                        if (!index.Success) continue;
+                        List<Filament> used = new List<Filament>();
+                        foreach (System.Text.RegularExpressions.Match tag in System.Text.RegularExpressions.Regex.Matches(plate.Value, "<filament\\b[^>]*>"))
+                        {
+                            int id;
+                            if (!int.TryParse(Attr(tag.Value, "id"), out id) || id < 1) continue;
+                            Filament f = new Filament();
+                            f.Id = id;
+                            f.Colour = AmsCheck.HexColour(Attr(tag.Value, "color"));
+                            f.Type = Attr(tag.Value, "type");
+                            used.Add(f);
+                        }
+                        sliced.Plates[int.Parse(index.Groups[1].Value)] = used;
+                    }
+                }
+                ZipArchiveEntry project = zip.GetEntry("Metadata/project_settings.config");
+                if (project != null)
+                {
+                    try
+                    {
+                        string text;
+                        using (StreamReader reader = new StreamReader(project.Open(), Encoding.UTF8)) text = reader.ReadToEnd();
+                        Dictionary<string, object> settings = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(text) as Dictionary<string, object>;
+                        object colours;
+                        if (settings != null && settings.TryGetValue("filament_colour", out colours) && colours is object[])
+                            sliced.FilamentCount = ((object[])colours).Length;
+                    }
+                    catch { }
+                }
+            }
+            foreach (List<Filament> used in sliced.Plates.Values)
+                foreach (Filament f in used) sliced.FilamentCount = Math.Max(sliced.FilamentCount, f.Id);
+            return sliced;
+        }
+    }
+
+    /** Picks the plate, the AMS slot for each filament, and bed levelling, before a print is sent. */
+    class PrintFileDialog : Form
+    {
+        readonly SlicedFile sliced;
+        readonly PrinterView view;
+        readonly ComboBox plates = new ComboBox();
+        readonly Panel rows = new Panel();
+        readonly CheckBox level = new CheckBox();
+        readonly List<KeyValuePair<SlicedFile.Filament, ComboBox>> choices = new List<KeyValuePair<SlicedFile.Filament, ComboBox>>();
+        readonly List<AmsTrayView> trays = new List<AmsTrayView>();
+
+        public int Plate { get; private set; }
+        public int[] Mapping { get; private set; }
+        public bool LevelBed { get { return level.Checked; } }
+
+        public PrintFileDialog(string printer, SlicedFile file, PrinterView v)
+        {
+            sliced = file;
+            view = v;
+            foreach (AmsUnitView unit in v.Ams) foreach (AmsTrayView tray in unit.Trays) trays.Add(tray);
+            Text = "Print on " + printer;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Theme.Bg;
+            ForeColor = Theme.Fg;
+            Font = Theme.Mono;
+            ClientSize = new Size(460, 320);
+            Label plateWord = new Label();
+            plateWord.Text = "Plate";
+            plateWord.SetBounds(16, 18, 120, 20);
+            Controls.Add(plateWord);
+            Theme.Combo(plates);
+            plates.DropDownStyle = ComboBoxStyle.DropDownList;
+            plates.SetBounds(140, 14, 304, 24);
+            foreach (int n in sliced.Plates.Keys) plates.Items.Add("Plate " + n);
+            Controls.Add(plates);
+            rows.SetBounds(16, 50, 428, 180);
+            rows.AutoScroll = true;
+            Controls.Add(rows);
+            level.Text = "Level the bed first";
+            level.Checked = true;
+            level.ForeColor = Theme.Fg;
+            level.SetBounds(16, 238, 300, 24);
+            Controls.Add(level);
+            Button ok = Theme.MakeButton("Print", true);
+            Button cancel = Theme.MakeButton("Cancel", false);
+            ok.SetBounds(ClientSize.Width - 16 - 100, ClientSize.Height - 16 - 32, 100, 32);
+            cancel.SetBounds(ok.Left - 8 - 100, ok.Top, 100, 32);
+            cancel.DialogResult = DialogResult.Cancel;
+            CancelButton = cancel;
+            ok.Click += delegate
+            {
+                int[] map = new int[Math.Max(1, sliced.FilamentCount)];
+                for (int i = 0; i < map.Length; i++) map[i] = -1;
+                foreach (KeyValuePair<SlicedFile.Filament, ComboBox> choice in choices)
+                {
+                    if (choice.Value.SelectedIndex < 0) { MessageBox.Show(this, "Pick a slot for every filament.", Text); return; }
+                    AmsTrayView tray = trays[choice.Value.SelectedIndex];
+                    map[choice.Key.Id - 1] = tray.Unit * 4 + tray.Tray;
+                }
+                Mapping = map;
+                Plate = PlateNumber();
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            Controls.Add(ok);
+            Controls.Add(cancel);
+            plates.SelectedIndexChanged += delegate { ShowRows(); };
+            if (plates.Items.Count > 0) plates.SelectedIndex = 0;
+        }
+
+        int PlateNumber()
+        {
+            int i = 0;
+            foreach (int n in sliced.Plates.Keys) if (i++ == plates.SelectedIndex) return n;
+            return 1;
+        }
+
+        void ShowRows()
+        {
+            rows.Controls.Clear();
+            choices.Clear();
+            List<SlicedFile.Filament> used = sliced.Plates[PlateNumber()];
+            if (used.Count == 0)
+            {
+                // A file without filament details: assume filament n prints from slot n.
+                for (int id = 1; id <= Math.Max(1, Math.Min(sliced.FilamentCount, trays.Count)); id++)
+                {
+                    SlicedFile.Filament f = new SlicedFile.Filament();
+                    f.Id = id;
+                    used.Add(f);
+                }
+            }
+            int y = 0;
+            foreach (SlicedFile.Filament f in used)
+            {
+                Label word = new Label();
+                word.Text = "Filament " + f.Id + (f.Type.Length > 0 ? " " + f.Type : "");
+                word.SetBounds(0, y + 4, 110, 20);
+                rows.Controls.Add(word);
+                Panel swatch = new Panel();
+                swatch.SetBounds(112, y + 4, 16, 16);
+                try { swatch.BackColor = f.Colour.Length == 7 ? ColorTranslator.FromHtml(f.Colour) : Theme.Raised; } catch { swatch.BackColor = Theme.Raised; }
+                rows.Controls.Add(swatch);
+                ComboBox slot = new ComboBox();
+                Theme.Combo(slot);
+                slot.DropDownStyle = ComboBoxStyle.DropDownList;
+                slot.SetBounds(136, y, 280, 24);
+                int best = -1;
+                for (int i = 0; i < trays.Count; i++)
+                {
+                    AmsTrayView t = trays[i];
+                    slot.Items.Add("Slot " + t.Slot + ": " + AmsCheck.TrayLabel(t));
+                    bool same = !t.Empty && f.Colour.Length > 0 && AmsCheck.SameSpoolColour(f.Colour, t.Colour);
+                    if (same && (best < 0 || t.Slot == f.Id)) best = i;
+                }
+                if (best < 0) best = trays.FindIndex(t => t.Slot == f.Id);
+                if (best >= 0) slot.SelectedIndex = best;
+                rows.Controls.Add(slot);
+                choices.Add(new KeyValuePair<SlicedFile.Filament, ComboBox>(f, slot));
+                y += 30;
+            }
+        }
+    }
+
     static class RawReport
     {
         static readonly Dictionary<string, DateTime> written = new Dictionary<string, DateTime>();
@@ -2932,6 +3227,7 @@ namespace HueJob
         public readonly PrinterSettings Printer;
         public readonly Button Edit = Theme.MakeButton("Edit", false);
         public readonly Button Remove = Theme.MakeButton("Remove", false);
+        public readonly Button PrintFile = Theme.MakeButton("Print a file", false);
         public readonly Button Resume = Theme.MakeButton("Confirm and resume", true);
         PrinterView view;
         string error = "";
@@ -2954,8 +3250,11 @@ namespace HueJob
             Remove.Size = new Size(80, 26);
             Resume.Size = new Size(210, 32);
             Resume.Visible = false;
+            PrintFile.Size = new Size(110, 26);
+            PrintFile.Visible = HelperBuild.CanControl;
             Controls.Add(Edit);
             Controls.Add(Remove);
+            Controls.Add(PrintFile);
             Controls.Add(Resume);
         }
 
@@ -3025,7 +3324,6 @@ namespace HueJob
             return string.Join("  ·  ", parts.ToArray());
         }
 
-        /** Lays the card out, drawing it when given a Graphics; returns the height it needs. */
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
@@ -3044,12 +3342,14 @@ namespace HueJob
             }
         }
 
+        /** Lays the card out, drawing it when given a Graphics; returns the height it needs. */
         int Arrange(Graphics g)
         {
             if (g != null) tiles.Clear();
             int w = Math.Max(200, Width - 2 * Pad);
             Remove.Location = new Point(Width - Pad - Remove.Width, 12);
             Edit.Location = new Point(Remove.Left - 6 - Edit.Width, 12);
+            PrintFile.Location = new Point(Edit.Left - 6 - PrintFile.Width, 12);
             int y = 14;
             // Name and state.
             Size nameSize = TextRenderer.MeasureText(Printer.Name, Theme.Heading);
@@ -4085,6 +4385,7 @@ namespace HueJob
                 card.Edit.Click += delegate { EditPrinter(chosen); };
                 card.Remove.Click += delegate { RemovePrinter(chosen); };
                 card.Resume.Click += delegate { Confirm(chosen.Id); };
+                card.PrintFile.Click += delegate { PrintFile(chosen); };
                 card.ReadTagClicked += tray =>
                 {
                     PrinterLink link = LinkFor(chosen.Id);
@@ -4226,6 +4527,105 @@ namespace HueJob
                 Save();
                 StartLinks();
                 RebuildCards();
+            }
+        }
+
+        /** Sends a sliced file to a printer and starts it: for when Bambu Studio cannot send. */
+        void PrintFile(PrinterSettings chosen)
+        {
+            PrinterLink link = LinkFor(chosen.Id);
+            PrinterView v = link == null ? null : link.View();
+            if (v == null || !v.Connected)
+            {
+                MessageBox.Show(this, "The helper is not connected to " + chosen.Name + ".", Text);
+                return;
+            }
+            if (v.State == "RUNNING" || v.State == "PAUSE" || v.State == "PREPARE")
+            {
+                MessageBox.Show(this, chosen.Name + " is printing. Wait for it to finish.", Text);
+                return;
+            }
+            string path;
+            using (OpenFileDialog open = new OpenFileDialog())
+            {
+                open.Title = "A sliced file to print on " + chosen.Name;
+                open.Filter = "Sliced Bambu files (*.gcode.3mf)|*.gcode.3mf|All files (*.*)|*.*";
+                if (open.ShowDialog(this) != DialogResult.OK) return;
+                path = open.FileName;
+            }
+            SlicedFile sliced;
+            try { sliced = SlicedFile.Read(path); }
+            catch (Exception error)
+            {
+                MessageBox.Show(this, "That file could not be read: " + error.Message, Text);
+                return;
+            }
+            if (sliced.Plates.Count == 0)
+            {
+                MessageBox.Show(this, "That file has no sliced plate. In Bambu Studio, slice it and use Export plate sliced file.", Text);
+                return;
+            }
+            using (PrintFileDialog dialog = new PrintFileDialog(chosen.Name, sliced, v))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                int plate = dialog.Plate;
+                int[] mapping = dialog.Mapping;
+                bool level = dialog.LevelBed;
+                string name = System.Text.RegularExpressions.Regex.Replace(Path.GetFileName(path), "[^A-Za-z0-9._ -]", "_");
+                Form waiting = new Form();
+                waiting.Text = Text;
+                waiting.FormBorderStyle = FormBorderStyle.FixedDialog;
+                waiting.ControlBox = false;
+                waiting.StartPosition = FormStartPosition.CenterParent;
+                waiting.BackColor = Theme.Bg;
+                waiting.ClientSize = new Size(380, 70);
+                Label words = new Label();
+                words.ForeColor = Theme.Fg;
+                words.Font = Theme.Mono;
+                words.SetBounds(16, 16, 350, 40);
+                words.Text = "Sending " + name + "…";
+                waiting.Controls.Add(words);
+                string failure = null;
+                Thread sending = new Thread(delegate ()
+                {
+                    try
+                    {
+                        using (Ftps ftps = new Ftps(chosen.Ip, chosen.AccessCode))
+                        using (FileStream file = File.OpenRead(path))
+                        {
+                            ftps.Put("/" + name, file, delegate (double done)
+                            {
+                                try { waiting.BeginInvoke((Action)delegate { words.Text = "Sending " + name + "… " + (int)(done * 100) + "%"; }); } catch { }
+                            });
+                        }
+                        try { waiting.BeginInvoke((Action)delegate { words.Text = "Starting the print…"; }); } catch { }
+                        // Printers have taken the file by either address; the second is tried when the first starts nothing.
+                        foreach (string url in new[] { "file:///sdcard/" + name, "ftp://" + name })
+                        {
+                            if (!link.StartPrint(name, url, plate, mapping, level)) { failure = "The helper could not reach the printer."; break; }
+                            DateTime until = DateTime.UtcNow.AddSeconds(20);
+                            while (DateTime.UtcNow < until)
+                            {
+                                string state = link.State();
+                                if (state == "PREPARE" || state == "RUNNING" || state == "SLICING") return;
+                                Thread.Sleep(500);
+                            }
+                        }
+                        if (failure == null) failure = "The file is on the printer, but it did not start. Start it from the printer's screen (it is on the SD card).";
+                    }
+                    catch (Exception error)
+                    {
+                        failure = error.Message;
+                    }
+                    finally
+                    {
+                        try { waiting.BeginInvoke((Action)delegate { waiting.Close(); }); } catch { }
+                    }
+                });
+                sending.IsBackground = true;
+                waiting.Shown += delegate { sending.Start(); };
+                waiting.ShowDialog(this);
+                if (failure != null) MessageBox.Show(this, failure, Text);
             }
         }
 
