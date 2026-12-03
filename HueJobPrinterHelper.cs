@@ -2937,6 +2937,10 @@ namespace HueJob
         string error = "";
         GateState gate;
         const int Pad = 16;
+        /** Where each AMS slot was drawn, for clicks. */
+        readonly List<KeyValuePair<Rectangle, AmsTrayView>> tiles = new List<KeyValuePair<Rectangle, AmsTrayView>>();
+        /** A slot whose tag the user asked the AMS to read. */
+        public event Action<AmsTrayView> ReadTagClicked;
 
         public PrinterCard(PrinterSettings printer)
         {
@@ -3022,8 +3026,27 @@ namespace HueJob
         }
 
         /** Lays the card out, drawing it when given a Graphics; returns the height it needs. */
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (!HelperBuild.CanControl || view == null || !view.Connected) return;
+            foreach (KeyValuePair<Rectangle, AmsTrayView> tile in tiles)
+            {
+                if (!tile.Key.Contains(e.Location)) continue;
+                AmsTrayView tray = tile.Value;
+                ContextMenu menu = new ContextMenu();
+                menu.MenuItems.Add("Ask the AMS to read slot " + tray.Slot + "'s tag", delegate
+                {
+                    if (ReadTagClicked != null) ReadTagClicked(tray);
+                });
+                menu.Show(this, e.Location);
+                return;
+            }
+        }
+
         int Arrange(Graphics g)
         {
+            if (g != null) tiles.Clear();
             int w = Math.Max(200, Width - 2 * Pad);
             Remove.Location = new Point(Width - Pad - Remove.Width, 12);
             Edit.Location = new Point(Remove.Left - 6 - Edit.Width, 12);
@@ -3077,6 +3100,7 @@ namespace HueJob
                     foreach (AmsTrayView tray in unit.Trays)
                     {
                         Rectangle tile = new Rectangle(Pad + tray.Tray * (tileW + 8), y, tileW, tileH);
+                        if (g != null) tiles.Add(new KeyValuePair<Rectangle, AmsTrayView>(tile, tray));
                         if (g != null)
                         {
                             SlotRow row;
@@ -4061,6 +4085,12 @@ namespace HueJob
                 card.Edit.Click += delegate { EditPrinter(chosen); };
                 card.Remove.Click += delegate { RemovePrinter(chosen); };
                 card.Resume.Click += delegate { Confirm(chosen.Id); };
+                card.ReadTagClicked += tray =>
+                {
+                    PrinterLink link = LinkFor(chosen.Id);
+                    if (link == null || !link.ReadTag(tray.Unit, tray.Tray))
+                        MessageBox.Show(this, "The helper could not ask the printer; it is not connected.", "HueJob printer helper");
+                };
                 cards.Controls.Add(card);
             }
             cards.ResumeLayout();
