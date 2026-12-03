@@ -1,0 +1,3503 @@
+// HueJob printer helper.
+//
+// Watches Bambu Lab printers on this network and passes what they are doing to
+// HueJob, so its Printer panel can sound the alarm and say which spools to swap
+// at each pause, from anywhere.
+//
+// It connects to each printer the way Bambu Studio does on a home network (MQTT
+// over TLS on port 8883, with the printer's LAN access code) and only listens:
+// it sends a printer nothing but a request for its status. When a print starts
+// it also fetches that print's file from the printer (FTPS on port 990, the
+// same access code) to read the swap sheet HueJob wrote into it, so it can say
+// what to swap even for a print sent from another computer. It posts HueJob the
+// printers' states (layer, printing or paused, time left) over HTTPS, with the
+// helper key from HueJob's Printer panel. Nothing on this network is opened to
+// the internet. Access codes and the key are kept on this PC only, encrypted
+// for this Windows user.
+//
+// It also sounds the alarm itself, on this PC: when a print pauses for a swap
+// it plays a sound and shows which spools to swap, and another sound when a
+// print finishes. With "Only on this PC" it sends HueJob nothing at all.
+//
+// Built with the C# compiler that comes with Windows (see build.cmd): it needs
+// the .NET Framework 4 that Windows 10 and 11 already have, and nothing else.
+
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Media;
+using System.Runtime.InteropServices;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("HueJob printer helper")]
+[assembly: AssemblyDescription("Passes what your Bambu Lab printers are doing to HueJob")]
+[assembly: AssemblyProduct("HueJob")]
+[assembly: AssemblyCompany("HusbandoMax")]
+[assembly: AssemblyCopyright("HusbandoMax")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+
+namespace HueJob
+{
+    /**
+     * Whether this build may tell a printer to pause and resume, for the AMS check.
+     * The helper HueJob hands out does (build.cmd defines PRINTER_CONTROL); "build.cmd
+     * listen" builds one that only listens: it checks the spools and sounds the alarm,
+     * and the print is resumed on the printer or in Bambu Handy.
+     */
+    static class HelperBuild
+    {
+#if PRINTER_CONTROL
+        public static readonly bool CanControl = true;
+#else
+        public static readonly bool CanControl = false;
+#endif
+    }
+
+    // ---- Settings -------------------------------------------------------------------
+
+    public class SavedPrinter
+    {
+        public string Id { get; set; }
+        public string Name { get; set; }
+        public string Ip { get; set; }
+        public string Serial { get; set; }
+        public string AccessCode { get; set; }
+    }
+
+    public class SavedSettings
+    {
+        public string Url { get; set; }
+        public string Key { get; set; }
+        public bool StartWithWindows { get; set; }
+        public List<SavedPrinter> Printers { get; set; }
+        public bool LocalOnly { get; set; }
+        public bool AlarmsOff { get; set; }
+        public string AlarmSound { get; set; }
+        public string AlarmFile { get; set; }
+        public string FinishSound { get; set; }
+        public string FinishFile { get; set; }
+        public int? Volume { get; set; }
+        public int? RepeatSeconds { get; set; }
+        public bool? CheckAms { get; set; }
+        public bool? PauseAtStart { get; set; }
+        public bool? AutoConfirm { get; set; }
+    }
+
+    public class PrinterSettings
+    {
+        public string Id;
+        public string Name;
+        public string Ip;
+        public string Serial;
+        public string AccessCode;
+    }
+
+    static class Secret
+    {
+        public static string Protect(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            byte[] sealedBytes = ProtectedData.Protect(Encoding.UTF8.GetBytes(text), null, DataProtectionScope.CurrentUser);
+            return Convert.ToBase64String(sealedBytes);
+        }
+
+        public static string Unprotect(string blob)
+        {
+            if (string.IsNullOrEmpty(blob)) return "";
+            try
+            {
+                byte[] plain = ProtectedData.Unprotect(Convert.FromBase64String(blob), null, DataProtectionScope.CurrentUser);
+                return Encoding.UTF8.GetString(plain);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+    }
+
+    class Settings
+    {
+        public static string FilePath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HueJobPrinterHelper", "helper.json");
+
+        public string Url = "";
+        public string Key = "";
+        public bool StartWithWindows;
+        public List<PrinterSettings> Printers = new List<PrinterSettings>();
+        /** Send HueJob nothing: watch and sound the alarm on this PC only. */
+        public bool LocalOnly;
+        public bool AlarmsOn = true;
+        public string AlarmSound = "chime";
+        public string AlarmFile = "";
+        public string FinishSound = "fanfare";
+        public string FinishFile = "";
+        public int Volume = 70;
+        public int RepeatSeconds = 30;
+        /** Check the AMS against the print's swap sheet, before printing and at each pause. */
+        public bool CheckAms = true;
+        /** Pause the printer before the first layer until the spools are confirmed. */
+        public bool PauseAtStart = true;
+        /** Resume by itself, after a short countdown, when everything matches. */
+        public bool AutoConfirm;
+
+        public static Settings Load()
+        {
+            Settings settings = new Settings();
+            try
+            {
+                if (!File.Exists(FilePath)) return settings;
+                SavedSettings saved = new JavaScriptSerializer().Deserialize<SavedSettings>(File.ReadAllText(FilePath, Encoding.UTF8));
+                if (saved == null) return settings;
+                settings.Url = saved.Url ?? "";
+                settings.Key = Secret.Unprotect(saved.Key);
+                settings.StartWithWindows = saved.StartWithWindows;
+                settings.LocalOnly = saved.LocalOnly;
+                settings.AlarmsOn = !saved.AlarmsOff;
+                if (!string.IsNullOrEmpty(saved.AlarmSound)) settings.AlarmSound = saved.AlarmSound;
+                if (!string.IsNullOrEmpty(saved.FinishSound)) settings.FinishSound = saved.FinishSound;
+                settings.AlarmFile = saved.AlarmFile ?? "";
+                settings.FinishFile = saved.FinishFile ?? "";
+                if (saved.Volume.HasValue) settings.Volume = Math.Max(0, Math.Min(100, saved.Volume.Value));
+                if (saved.RepeatSeconds.HasValue) settings.RepeatSeconds = Math.Max(0, Math.Min(600, saved.RepeatSeconds.Value));
+                if (saved.CheckAms.HasValue) settings.CheckAms = saved.CheckAms.Value;
+                if (saved.PauseAtStart.HasValue) settings.PauseAtStart = saved.PauseAtStart.Value;
+                if (saved.AutoConfirm.HasValue) settings.AutoConfirm = saved.AutoConfirm.Value;
+                if (saved.Printers != null)
+                {
+                    foreach (SavedPrinter p in saved.Printers)
+                    {
+                        if (p == null || string.IsNullOrEmpty(p.Serial)) continue;
+                        PrinterSettings printer = new PrinterSettings();
+                        printer.Id = string.IsNullOrEmpty(p.Id) ? p.Serial : p.Id;
+                        printer.Name = p.Name ?? p.Serial;
+                        printer.Ip = p.Ip ?? "";
+                        printer.Serial = p.Serial;
+                        printer.AccessCode = Secret.Unprotect(p.AccessCode);
+                        settings.Printers.Add(printer);
+                    }
+                }
+            }
+            catch
+            {
+                // Unreadable settings start afresh.
+            }
+            return settings;
+        }
+
+        public void Save()
+        {
+            SavedSettings saved = new SavedSettings();
+            saved.Url = Url;
+            saved.Key = Secret.Protect(Key);
+            saved.StartWithWindows = StartWithWindows;
+            saved.LocalOnly = LocalOnly;
+            saved.AlarmsOff = !AlarmsOn;
+            saved.AlarmSound = AlarmSound;
+            saved.AlarmFile = AlarmFile;
+            saved.FinishSound = FinishSound;
+            saved.FinishFile = FinishFile;
+            saved.Volume = Volume;
+            saved.RepeatSeconds = RepeatSeconds;
+            saved.CheckAms = CheckAms;
+            saved.PauseAtStart = PauseAtStart;
+            saved.AutoConfirm = AutoConfirm;
+            saved.Printers = new List<SavedPrinter>();
+            foreach (PrinterSettings p in Printers)
+            {
+                SavedPrinter s = new SavedPrinter();
+                s.Id = p.Id;
+                s.Name = p.Name;
+                s.Ip = p.Ip;
+                s.Serial = p.Serial;
+                s.AccessCode = Secret.Protect(p.AccessCode);
+                saved.Printers.Add(s);
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+            File.WriteAllText(FilePath, new JavaScriptSerializer().Serialize(saved), Encoding.UTF8);
+        }
+    }
+
+    // ---- One printer ----------------------------------------------------------------
+
+    class PrinterLink
+    {
+        static readonly string[] Fields = {
+            "gcode_state", "layer_num", "total_layer_num", "mc_percent", "mc_remaining_time",
+            "subtask_name", "gcode_file", "print_error", "stg_cur"
+        };
+
+        public readonly PrinterSettings Settings;
+        readonly object gate = new object();
+        readonly object writeGate = new object();
+        readonly Dictionary<string, object> print = new Dictionary<string, object>();
+        bool connected;
+        string error = "Connecting…";
+        // The swap sheet read from the print's own file, for the print it was read from.
+        string jobKey = "";
+        string jobName = "";
+        List<string> jobSheet;
+        string jobError = "";
+        int jobTries;
+        DateTime jobTriedAt = DateTime.MinValue;
+        bool jobBusy;
+        // The AMS: each unit's trays by id, with the fields last reported for each.
+        readonly SortedDictionary<int, SortedDictionary<int, Dictionary<string, object>>> ams =
+            new SortedDictionary<int, SortedDictionary<int, Dictionary<string, object>>>();
+        string requestTopic = "";
+        volatile bool stopped;
+        TcpClient tcp;
+        SslStream ssl;
+
+        public PrinterLink(PrinterSettings settings)
+        {
+            Settings = settings;
+        }
+
+        public void Start()
+        {
+            Thread thread = new Thread(Run);
+            thread.IsBackground = true;
+            thread.Name = "printer " + Settings.Name;
+            thread.Start();
+        }
+
+        public void Stop()
+        {
+            stopped = true;
+            Close();
+        }
+
+        void Close()
+        {
+            try { if (ssl != null) ssl.Dispose(); } catch { }
+            try { if (tcp != null) tcp.Close(); } catch { }
+        }
+
+        /** What HueJob is sent for this printer. */
+        public Dictionary<string, object> Snapshot()
+        {
+            lock (gate)
+            {
+                Dictionary<string, object> state = new Dictionary<string, object>();
+                state["id"] = Settings.Id;
+                state["name"] = Settings.Name;
+                state["connected"] = connected;
+                state["error"] = connected ? "" : error;
+                state["print"] = new Dictionary<string, object>(print);
+                List<object> units = new List<object>();
+                foreach (AmsUnitView unit in AmsUnits())
+                {
+                    List<object> trays = new List<object>();
+                    foreach (AmsTrayView tray in unit.Trays)
+                    {
+                        Dictionary<string, object> t = new Dictionary<string, object>();
+                        t["tray"] = tray.Tray;
+                        t["empty"] = tray.Empty;
+                        t["type"] = tray.Type;
+                        t["name"] = tray.Name;
+                        t["colour"] = tray.Colour;
+                        t["tagged"] = tray.Tagged;
+                        t["idx"] = tray.Idx;
+                        trays.Add(t);
+                    }
+                    Dictionary<string, object> u = new Dictionary<string, object>();
+                    u["unit"] = unit.Unit;
+                    u["trays"] = trays;
+                    units.Add(u);
+                }
+                state["ams"] = units;
+                // Whether HueJob's Printer panel may offer to resume this printer through the helper.
+                state["canResume"] = HelperBuild.CanControl;
+                if (jobName.Length > 0)
+                {
+                    Dictionary<string, object> job = new Dictionary<string, object>();
+                    job["name"] = jobName;
+                    if (jobSheet != null) job["sheet"] = jobSheet;
+                    if (jobError.Length > 0) job["error"] = jobError;
+                    state["job"] = job;
+                }
+                return state;
+            }
+        }
+
+        /** What this PC's alarm needs to know about the printer now. */
+        public PrinterView View()
+        {
+            lock (gate)
+            {
+                PrinterView view = new PrinterView();
+                view.Id = Settings.Id;
+                view.Name = Settings.Name;
+                view.Connected = connected;
+                view.State = connected ? Text("gcode_state") : "";
+                view.Layer = Number("layer_num");
+                view.TotalLayers = Number("total_layer_num");
+                view.RemainingMin = Number("mc_remaining_time");
+                view.Stage = Number("stg_cur");
+                view.Percent = Number("mc_percent");
+                view.File = Text("subtask_name");
+                view.Ams = AmsUnits();
+                view.Sheet = jobSheet == null ? null : SwapSheet.Parse(jobSheet);
+                view.SheetError = jobError;
+                return view;
+            }
+        }
+
+        static object Get(Dictionary<string, object> fields, string key)
+        {
+            object value;
+            return fields != null && fields.TryGetValue(key, out value) ? value : null;
+        }
+
+        static object[] List(object value)
+        {
+            object[] items = value as object[];
+            if (items != null) return items;
+            System.Collections.ArrayList list = value as System.Collections.ArrayList;
+            return list != null ? list.ToArray() : null;
+        }
+
+        /**
+         * Takes the "ams" part of a report into what is known of the AMS. A printer
+         * may send only the unit or tray that changed, so units and trays merge by
+         * id; a tray sent with nothing but its id has been emptied.
+         */
+        void MergeAms(object raw)
+        {
+            object[] units = List(Get(raw as Dictionary<string, object>, "ams"));
+            if (units == null) return;
+            foreach (object u in units)
+            {
+                Dictionary<string, object> unit = u as Dictionary<string, object>;
+                int id;
+                if (unit == null || !int.TryParse(Convert.ToString(Get(unit, "id")), out id) || id < 0 || id > 127) continue;
+                SortedDictionary<int, Dictionary<string, object>> trays;
+                if (!ams.TryGetValue(id, out trays))
+                {
+                    trays = new SortedDictionary<int, Dictionary<string, object>>();
+                    ams[id] = trays;
+                }
+                object[] items = List(Get(unit, "tray"));
+                if (items == null) continue;
+                foreach (object t in items)
+                {
+                    Dictionary<string, object> tray = t as Dictionary<string, object>;
+                    int index;
+                    if (tray == null || !int.TryParse(Convert.ToString(Get(tray, "id")), out index) || index < 0 || index > 3) continue;
+                    if (tray.Count == 1)
+                    {
+                        trays[index] = new Dictionary<string, object>();
+                        continue;
+                    }
+                    Dictionary<string, object> kept;
+                    if (!trays.TryGetValue(index, out kept))
+                    {
+                        kept = new Dictionary<string, object>();
+                        trays[index] = kept;
+                    }
+                    foreach (KeyValuePair<string, object> pair in tray) kept[pair.Key] = pair.Value;
+                }
+            }
+        }
+
+        /** What each AMS slot holds, numbered as a swap sheet numbers slots. Call inside the lock. */
+        List<AmsUnitView> AmsUnits()
+        {
+            List<AmsUnitView> units = new List<AmsUnitView>();
+            foreach (KeyValuePair<int, SortedDictionary<int, Dictionary<string, object>>> unit in ams)
+            {
+                AmsUnitView view = new AmsUnitView();
+                view.Unit = unit.Key;
+                foreach (KeyValuePair<int, Dictionary<string, object>> tray in unit.Value)
+                {
+                    AmsTrayView t = new AmsTrayView();
+                    t.Unit = unit.Key;
+                    t.Tray = tray.Key;
+                    t.Slot = unit.Key * 4 + tray.Key + 1;
+                    t.Type = Convert.ToString(Get(tray.Value, "tray_type")).Trim();
+                    t.Empty = t.Type.Length == 0;
+                    t.Name = Convert.ToString(Get(tray.Value, "tray_sub_brands")).Trim();
+                    t.Colour = t.Empty ? "" : AmsCheck.HexColour(Convert.ToString(Get(tray.Value, "tray_color")));
+                    t.Tagged = Convert.ToString(Get(tray.Value, "tag_uid")).Trim().Trim('0').Length > 0;
+                    t.Idx = Convert.ToString(Get(tray.Value, "tray_info_idx")).Trim();
+                    view.Trays.Add(t);
+                }
+                units.Add(view);
+            }
+            return units;
+        }
+
+        /** Sends the printer a command: "pause" or "resume". False when it could not be sent. */
+        public bool Send(string command)
+        {
+#if !PRINTER_CONTROL
+            return false;
+#else
+            if (command != "pause" && command != "resume") return false;
+            lock (gate)
+            {
+                if (!connected || requestTopic.Length == 0) return false;
+            }
+            try
+            {
+                string body = "{\"print\":{\"sequence_id\":\"" + (Environment.TickCount & 0xFFFF) +
+                    "\",\"command\":\"" + command + "\",\"param\":\"\"}}";
+                Write(Packet(0x30, Concat(Str(requestTopic), Encoding.UTF8.GetBytes(body))));
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+#endif
+        }
+
+        string Text(string field)
+        {
+            object value;
+            return print.TryGetValue(field, out value) && value != null ? Convert.ToString(value) : "";
+        }
+
+        int Number(string field)
+        {
+            object value;
+            if (!print.TryGetValue(field, out value) || value == null) return -1;
+            try { return Convert.ToInt32(value); } catch { return -1; }
+        }
+
+        public string StatusLine()
+        {
+            lock (gate)
+            {
+                if (!connected) return error;
+                object stateName;
+                if (!print.TryGetValue("gcode_state", out stateName)) return "Connected, waiting for the printer";
+                object layer, total, percent;
+                print.TryGetValue("layer_num", out layer);
+                print.TryGetValue("total_layer_num", out total);
+                print.TryGetValue("mc_percent", out percent);
+                string text = Plain(Convert.ToString(stateName));
+                if (layer != null && total != null && Convert.ToString(total) != "0")
+                    text += string.Format(", layer {0} of {1}", layer, total);
+                if (percent != null && Convert.ToString(stateName) == "RUNNING") text += string.Format(", {0}%", percent);
+                return text;
+            }
+        }
+
+        static string Plain(string state)
+        {
+            switch (state)
+            {
+                case "RUNNING": return "Printing";
+                case "PAUSE": return "Paused";
+                case "FINISH": return "Finished";
+                case "FAILED": return "Failed";
+                case "PREPARE": return "Getting ready";
+                case "IDLE": return "Idle";
+                default: return state;
+            }
+        }
+
+        /** Reads the swap sheet from the print's file once per print, in the background. */
+        void MaybeReadJob()
+        {
+            string task, file, state;
+            lock (gate)
+            {
+                object value;
+                task = print.TryGetValue("subtask_name", out value) ? Convert.ToString(value) : "";
+                file = print.TryGetValue("gcode_file", out value) ? Convert.ToString(value) : "";
+                state = print.TryGetValue("gcode_state", out value) ? Convert.ToString(value) : "";
+                if (task.Length == 0 || (state != "RUNNING" && state != "PAUSE" && state != "PREPARE")) return;
+                string key = task + "|" + file;
+                if (key != jobKey)
+                {
+                    jobKey = key;
+                    jobName = task;
+                    jobSheet = null;
+                    jobError = "";
+                    jobTries = 0;
+                    jobTriedAt = DateTime.MinValue;
+                }
+                // A few tries a couple of minutes apart; a print without a sheet is not asked again.
+                if (jobBusy || jobSheet != null || jobTries >= 3 || (DateTime.UtcNow - jobTriedAt).TotalSeconds < 120) return;
+                jobBusy = true;
+                jobTries++;
+                jobTriedAt = DateTime.UtcNow;
+            }
+            string mine = task + "|" + file;
+            Thread reading = new Thread(delegate ()
+            {
+                List<string> sheet = null;
+                string failure = "";
+                try
+                {
+                    sheet = JobReader.Read(Settings, task, file);
+                    if (sheet == null) failure = "This print was not made in HueJob, so it has no swap sheet.";
+                }
+                catch (Exception e)
+                {
+                    Exception inner = e;
+                    while (inner.InnerException != null) inner = inner.InnerException;
+                    failure = inner.Message;
+                }
+                lock (gate)
+                {
+                    jobBusy = false;
+                    if (jobKey != mine) return;
+                    jobSheet = sheet;
+                    jobError = failure;
+                    if (sheet == null && failure.StartsWith("This print was not made")) jobTries = 3;
+                }
+            });
+            reading.IsBackground = true;
+            reading.Start();
+        }
+
+        void Run()
+        {
+            int wait = 5;
+            while (!stopped)
+            {
+                try
+                {
+                    RunOnce();
+                }
+                catch (Exception e)
+                {
+                    if (stopped) return;
+                    Exception inner = e;
+                    while (inner.InnerException != null) inner = inner.InnerException;
+                    lock (gate)
+                    {
+                        if (connected) wait = 5;
+                        connected = false;
+                        error = inner.Message;
+                    }
+                }
+                finally
+                {
+                    Close();
+                }
+                for (int i = 0; i < wait * 10 && !stopped; i++) Thread.Sleep(100);
+                wait = Math.Min(wait * 2, 60);
+            }
+        }
+
+        static byte[] Str(string text)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            return Concat(new byte[] { (byte)(bytes.Length >> 8), (byte)(bytes.Length & 255) }, bytes);
+        }
+
+        static byte[] Concat(params byte[][] parts)
+        {
+            int size = 0;
+            foreach (byte[] part in parts) size += part.Length;
+            byte[] all = new byte[size];
+            int at = 0;
+            foreach (byte[] part in parts)
+            {
+                Buffer.BlockCopy(part, 0, all, at, part.Length);
+                at += part.Length;
+            }
+            return all;
+        }
+
+        static byte[] Packet(byte type, byte[] body)
+        {
+            List<byte> head = new List<byte>();
+            head.Add(type);
+            int length = body.Length;
+            do
+            {
+                int digit = length % 128;
+                length /= 128;
+                if (length > 0) digit |= 128;
+                head.Add((byte)digit);
+            } while (length > 0);
+            return Concat(head.ToArray(), body);
+        }
+
+        void Write(byte[] bytes)
+        {
+            lock (writeGate)
+            {
+                ssl.Write(bytes, 0, bytes.Length);
+                ssl.Flush();
+            }
+        }
+
+        static void ReadFully(Stream stream, byte[] buffer)
+        {
+            int at = 0;
+            while (at < buffer.Length)
+            {
+                int count = stream.Read(buffer, at, buffer.Length - at);
+                if (count <= 0) throw new IOException("The printer closed the connection.");
+                at += count;
+            }
+        }
+
+        void RunOnce()
+        {
+            string ip = Settings.Ip;
+            tcp = new TcpClient();
+            IAsyncResult opening = tcp.BeginConnect(ip, 8883, null, null);
+            if (!opening.AsyncWaitHandle.WaitOne(10000))
+                throw new Exception("No answer from the printer at " + ip + ". Check the IP address and that the printer is on.");
+            tcp.EndConnect(opening);
+            // The printer's certificate is its own; the access code is what proves it is yours.
+            ssl = new SslStream(tcp.GetStream(), false, delegate { return true; });
+            ssl.ReadTimeout = 15000;
+            ssl.AuthenticateAsClient(ip, null, SslProtocols.Tls12, false);
+
+            Write(Packet(0x10, Concat(Str("MQTT"), new byte[] { 4, 0xC2, 0, 30 },
+                Str("huejob-helper-" + Settings.Id), Str("bblp"), Str(Settings.AccessCode))));
+
+            string reportTopic = "device/" + Settings.Serial + "/report";
+            requestTopic = "device/" + Settings.Serial + "/request";
+            byte[] pushall = Packet(0x30, Concat(Str(requestTopic),
+                Encoding.UTF8.GetBytes("{\"pushing\":{\"sequence_id\":\"0\",\"command\":\"pushall\",\"version\":1,\"push_target\":1}}")));
+            JavaScriptSerializer json = new JavaScriptSerializer();
+            json.MaxJsonLength = 8 * 1024 * 1024;
+
+            // Keeps the connection alive and asks for the full state now and then.
+            bool live = true;
+            Thread keeper = new Thread(delegate ()
+            {
+                DateTime lastPing = DateTime.UtcNow;
+                DateTime lastPushall = DateTime.UtcNow;
+                while (live && !stopped)
+                {
+                    Thread.Sleep(500);
+                    bool isConnected;
+                    lock (gate) isConnected = connected;
+                    if (!isConnected) continue;
+                    try
+                    {
+                        if ((DateTime.UtcNow - lastPing).TotalSeconds >= 24)
+                        {
+                            Write(new byte[] { 0xC0, 0 });
+                            lastPing = DateTime.UtcNow;
+                        }
+                        if ((DateTime.UtcNow - lastPushall).TotalMinutes >= 5)
+                        {
+                            Write(pushall);
+                            lastPushall = DateTime.UtcNow;
+                        }
+                    }
+                    catch
+                    {
+                        return;
+                    }
+                }
+            });
+            keeper.IsBackground = true;
+            keeper.Start();
+            try
+            {
+                while (!stopped)
+                {
+                    int first = ssl.ReadByte();
+                    if (first < 0) throw new IOException("The printer closed the connection.");
+                    int length = 0;
+                    int multiplier = 1;
+                    int digit;
+                    do
+                    {
+                        digit = ssl.ReadByte();
+                        if (digit < 0) throw new IOException("The printer closed the connection.");
+                        length += (digit & 127) * multiplier;
+                        multiplier *= 128;
+                    } while ((digit & 128) != 0);
+                    byte[] body = new byte[length];
+                    ReadFully(ssl, body);
+                    int type = first >> 4;
+                    if (type == 2)
+                    {
+                        if (body.Length < 2 || body[1] != 0)
+                            throw new Exception("The printer turned the connection down. Check the access code: it changes when LAN mode is switched on or off.");
+                        lock (gate)
+                        {
+                            connected = true;
+                            error = "";
+                        }
+                        // Reports come often while printing; a long silence means the link is gone.
+                        ssl.ReadTimeout = 90000;
+                        Write(Packet(0x82, Concat(new byte[] { 0, 1 }, Str(reportTopic), new byte[] { 0 })));
+                        Write(pushall);
+                    }
+                    else if (type == 3 && body.Length >= 2)
+                    {
+                        int topicLength = body[0] * 256 + body[1];
+                        if (body.Length < 2 + topicLength) continue;
+                        string topic = Encoding.UTF8.GetString(body, 2, topicLength);
+                        int skip = 2 + topicLength + ((((first & 15) >> 1) & 3) > 0 ? 2 : 0);
+                        if (topic != reportTopic || body.Length <= skip) continue;
+                        try
+                        {
+                            Dictionary<string, object> report = json.DeserializeObject(
+                                Encoding.UTF8.GetString(body, skip, body.Length - skip)) as Dictionary<string, object>;
+                            object printObject;
+                            if (report == null || !report.TryGetValue("print", out printObject)) continue;
+                            Dictionary<string, object> fields = printObject as Dictionary<string, object>;
+                            if (fields == null) continue;
+                            lock (gate)
+                            {
+                                foreach (string field in Fields)
+                                {
+                                    object value;
+                                    if (fields.TryGetValue(field, out value) && value != null) print[field] = value;
+                                }
+                                object amsReport;
+                                if (fields.TryGetValue("ams", out amsReport)) MergeAms(amsReport);
+                            }
+                            MaybeReadJob();
+                        }
+                        catch
+                        {
+                            // A report this cannot read; the next one may be.
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                live = false;
+            }
+        }
+    }
+
+    // ---- The print's own swap sheet ----------------------------------------------------
+
+    /** A small FTPS client: the printer's file access, encrypted from the start (port 990). */
+    class Ftps : IDisposable
+    {
+        readonly string host;
+        readonly TcpClient control;
+        readonly SslStream ssl;
+        readonly StreamReader reader;
+
+        public Ftps(string host, string accessCode)
+        {
+            this.host = host;
+            control = Open(host, 990);
+            ssl = Secure(control);
+            reader = new StreamReader(ssl, Encoding.ASCII);
+            Expect(220);
+            Send("USER bblp", 331, 230);
+            Send("PASS " + accessCode, 230);
+            Send("PBSZ 0", 200);
+            Send("PROT P", 200);
+            Send("TYPE I", 200);
+        }
+
+        static TcpClient Open(string host, int port)
+        {
+            TcpClient tcp = new TcpClient();
+            IAsyncResult opening = tcp.BeginConnect(host, port, null, null);
+            if (!opening.AsyncWaitHandle.WaitOne(10000)) throw new Exception("The printer's file access did not answer.");
+            tcp.EndConnect(opening);
+            return tcp;
+        }
+
+        SslStream Secure(TcpClient tcp)
+        {
+            SslStream stream = new SslStream(tcp.GetStream(), false, delegate { return true; });
+            stream.ReadTimeout = 30000;
+            stream.WriteTimeout = 30000;
+            // The same name for every connection lets Windows resume the TLS session,
+            // which the printer's file server asks of its data connections.
+            stream.AuthenticateAsClient(host, null, SslProtocols.Tls12, false);
+            return stream;
+        }
+
+        string Reply()
+        {
+            string line = reader.ReadLine();
+            if (line == null) throw new IOException("The printer's file access closed the connection.");
+            if (line.Length >= 4 && line[3] == '-')
+            {
+                string end = line.Substring(0, 3) + " ";
+                string next;
+                do
+                {
+                    next = reader.ReadLine();
+                    if (next == null) throw new IOException("The printer's file access closed the connection.");
+                } while (!next.StartsWith(end));
+                return next;
+            }
+            return line;
+        }
+
+        string Expect(params int[] codes)
+        {
+            string line = Reply();
+            int code;
+            if (line.Length < 3 || !int.TryParse(line.Substring(0, 3), out code) || Array.IndexOf(codes, code) < 0)
+                throw new IOException("The printer's file access said: " + line);
+            return line;
+        }
+
+        void Write(string command)
+        {
+            byte[] bytes = Encoding.ASCII.GetBytes(command + "\r\n");
+            ssl.Write(bytes, 0, bytes.Length);
+            ssl.Flush();
+        }
+
+        string Send(string command, params int[] codes)
+        {
+            Write(command);
+            return Expect(codes);
+        }
+
+        /** Runs a command that sends data back, and returns the data, up to `limit` bytes. */
+        byte[] Transfer(string command, int limit)
+        {
+            string pasv = Send("PASV", 227);
+            int open = pasv.IndexOf('('), close = pasv.IndexOf(')');
+            string[] parts = pasv.Substring(open + 1, close - open - 1).Split(',');
+            int port = int.Parse(parts[4].Trim()) * 256 + int.Parse(parts[5].Trim());
+            using (TcpClient data = Open(host, port))
+            {
+                Send(command, 150, 125);
+                using (SslStream stream = Secure(data))
+                using (MemoryStream all = new MemoryStream())
+                {
+                    byte[] buffer = new byte[81920];
+                    int count;
+                    while ((count = stream.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        all.Write(buffer, 0, count);
+                        if (all.Length > limit) throw new IOException("The print's file is too large to read.");
+                    }
+                    data.Close();
+                    Expect(226, 250);
+                    return all.ToArray();
+                }
+            }
+        }
+
+        public List<string> Names(string folder)
+        {
+            List<string> names = new List<string>();
+            try
+            {
+                string text = Encoding.UTF8.GetString(Transfer("NLST " + folder, 1 << 20));
+                foreach (string raw in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string name = raw.Trim();
+                    int slash = name.LastIndexOf('/');
+                    names.Add(slash >= 0 ? name.Substring(slash + 1) : name);
+                }
+            }
+            catch (IOException)
+            {
+                // A folder this printer does not have.
+            }
+            return names;
+        }
+
+        public byte[] Get(string path)
+        {
+            return Transfer("RETR " + path, 400 << 20);
+        }
+
+        public void Dispose()
+        {
+            try { Write("QUIT"); } catch { }
+            try { ssl.Dispose(); } catch { }
+            try { control.Close(); } catch { }
+        }
+    }
+
+    static class JobReader
+    {
+        public const string Start = "HueJob swap sheet:";
+        public const string End = "End of the HueJob swap sheet.";
+
+        /** The swap sheet of the print the printer names, or null when the print has none. */
+        public static List<string> Read(PrinterSettings printer, string task, string file)
+        {
+            List<string> wanted = new List<string>();
+            string fileName = file ?? "";
+            int slash = fileName.LastIndexOf('/');
+            if (slash >= 0) fileName = fileName.Substring(slash + 1);
+            if (fileName.EndsWith(".3mf", StringComparison.OrdinalIgnoreCase) || fileName.EndsWith(".gcode", StringComparison.OrdinalIgnoreCase))
+                wanted.Add(fileName);
+            if (!string.IsNullOrEmpty(task))
+            {
+                wanted.Add(task + ".gcode.3mf");
+                wanted.Add(task + ".3mf");
+                wanted.Add(task + ".gcode");
+            }
+            using (Ftps ftps = new Ftps(printer.Ip, printer.AccessCode))
+            {
+                foreach (string folder in new[] { "/", "/cache" })
+                {
+                    List<string> names = ftps.Names(folder);
+                    foreach (string name in wanted)
+                    {
+                        string found = names.Find(delegate (string n) { return string.Equals(n, name, StringComparison.OrdinalIgnoreCase); });
+                        if (found == null) continue;
+                        byte[] bytes = ftps.Get((folder == "/" ? "/" : folder + "/") + found);
+                        return SheetIn(bytes);
+                    }
+                }
+            }
+            throw new FileNotFoundException("The print's file is not on the printer, so it cannot be read.");
+        }
+
+        /** The sheet in a print file: a .gcode.3mf, or plain G-code. */
+        static List<string> SheetIn(byte[] bytes)
+        {
+            if (bytes.Length > 1 && bytes[0] == (byte)'P' && bytes[1] == (byte)'K')
+            {
+                using (ZipArchive zip = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read))
+                {
+                    foreach (ZipArchiveEntry entry in zip.Entries)
+                    {
+                        if (!entry.FullName.StartsWith("Metadata/plate_", StringComparison.OrdinalIgnoreCase) ||
+                            !entry.FullName.EndsWith(".gcode", StringComparison.OrdinalIgnoreCase)) continue;
+                        using (StreamReader reader = new StreamReader(entry.Open(), Encoding.UTF8))
+                            return SheetInGcode(reader);
+                    }
+                }
+                return null;
+            }
+            using (StreamReader reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8))
+                return SheetInGcode(reader);
+        }
+
+        /** Bambu Studio copies the process notes into the settings at the top of the G-code. */
+        static List<string> SheetInGcode(StreamReader reader)
+        {
+            const string key = "; process_notes = ";
+            for (int i = 0; i < 4000; i++)
+            {
+                string line = reader.ReadLine();
+                if (line == null) break;
+                if (!line.StartsWith(key)) continue;
+                string notes = Unescape(line.Substring(key.Length));
+                int start = notes.IndexOf(Start), end = notes.IndexOf(End);
+                if (start < 0 || end <= start) return null;
+                List<string> sheet = new List<string>();
+                foreach (string part in notes.Substring(start + Start.Length, end - start - Start.Length).Split('\n'))
+                    sheet.Add(part.TrimEnd());
+                while (sheet.Count > 0 && sheet[0].Length == 0) sheet.RemoveAt(0);
+                while (sheet.Count > 0 && sheet[sheet.Count - 1].Length == 0) sheet.RemoveAt(sheet.Count - 1);
+                return sheet;
+            }
+            return null;
+        }
+
+        static string Unescape(string text)
+        {
+            StringBuilder plain = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '\\' && i + 1 < text.Length)
+                {
+                    char next = text[++i];
+                    plain.Append(next == 'n' ? '\n' : next == 't' ? '\t' : next == 'r' ? '\r' : next);
+                }
+                else plain.Append(c);
+            }
+            return plain.ToString();
+        }
+    }
+
+
+    // ---- The alarm on this PC ------------------------------------------------------------
+
+    class PrinterView
+    {
+        public string Id, Name, State, File, SheetError;
+        public bool Connected;
+        public int Layer, TotalLayers, RemainingMin, Stage, Percent;
+        public SwapSheet Sheet;
+        public List<AmsUnitView> Ams = new List<AmsUnitView>();
+    }
+
+    // ---- The AMS against the swap sheet ----------------------------------------------------
+
+    class AmsTrayView
+    {
+        /** As the swap sheet numbers slots: AMS 1 is 1 to 4, AMS 2 is 5 to 8. */
+        public int Slot, Unit, Tray;
+        public bool Empty, Tagged;
+        public string Type = "", Name = "", Colour = "";
+        /** Bambu filament id, such as "GFA00" for PLA Basic, when the printer says. */
+        public string Idx = "";
+    }
+
+    class AmsUnitView
+    {
+        public int Unit;
+        public List<AmsTrayView> Trays = new List<AmsTrayView>();
+    }
+
+    class SpoolWant
+    {
+        public int Slot;
+        public string Name = "";
+        /** #RRGGBB, or "" when the sheet gives none. */
+        public string Colour = "";
+    }
+
+    class SlotRow
+    {
+        public SpoolWant Want;
+        public AmsTrayView Have;
+        public bool Ok;
+        public string Problem = "";
+    }
+
+    class AmsCheckResult
+    {
+        /** "start" before printing, "pause" at a pause (after its swap), "printing" between pauses. */
+        public string Phase = "";
+        public int Pause;
+        public List<SlotRow> Rows = new List<SlotRow>();
+        public bool Ok;
+    }
+
+    /**
+     * Names the spool in a slot the way it is sold, "PLA Basic - Pink", the same way
+     * the Printer panel does (src/lib/spoolNames.ts). The printer reports a filament
+     * id, product and colour code, never the colour's name; Bambu's catalogue
+     * (colours.json) gives it. A colour set by hand takes the nearest one in its line.
+     */
+    static class SpoolNames
+    {
+        public const int NearColour = 40;
+
+        class Line
+        {
+            public string FilaId = "", Name = "", Type = "";
+            public List<string[]> Colours = new List<string[]>();
+        }
+
+        static readonly List<Line> lines = new List<Line>();
+
+        static SpoolNames()
+        {
+            try
+            {
+                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("colours.json"))
+                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    object[] all = new JavaScriptSerializer().DeserializeObject(reader.ReadToEnd()) as object[];
+                    foreach (object item in all)
+                    {
+                        Dictionary<string, object> entry = (Dictionary<string, object>)item;
+                        Line line = new Line();
+                        line.FilaId = Convert.ToString(entry["filaId"]);
+                        line.Name = Convert.ToString(entry["line"]);
+                        line.Type = Convert.ToString(entry["type"]);
+                        foreach (object c in (object[])entry["colours"])
+                        {
+                            object[] colour = (object[])c;
+                            line.Colours.Add(new string[] { Convert.ToString(colour[0]), Convert.ToString(colour[1]), Convert.ToString(colour[2]) });
+                        }
+                        lines.Add(line);
+                    }
+                }
+            }
+            catch
+            {
+                // Without the table spools are named by product and colour code.
+            }
+        }
+
+        static double Gap(string a, string b)
+        {
+            Color x = ColorTranslator.FromHtml(a);
+            Color y = ColorTranslator.FromHtml(b);
+            int dr = x.R - y.R, dg = x.G - y.G, db = x.B - y.B;
+            return Math.Sqrt(dr * dr + dg * dg + db * db);
+        }
+
+        /** The product line and colour name of a slot's spool; near is true for a hand-set colour's nearest name. */
+        public static void Name(AmsTrayView tray, out string line, out string colour, out bool near)
+        {
+            List<Line> found = lines.FindAll(delegate (Line l) { return tray.Idx.Length > 0 && string.Equals(l.FilaId, tray.Idx, StringComparison.OrdinalIgnoreCase); });
+            if (found.Count == 0 && tray.Name.Length > 0)
+                found = lines.FindAll(delegate (Line l) { return string.Equals(l.Name, tray.Name, StringComparison.OrdinalIgnoreCase); });
+            line = found.Count > 0 ? found[0].Name : tray.Name.Length > 0 ? tray.Name : tray.Type.Length > 0 ? tray.Type : "Unknown";
+            near = false;
+            if (tray.Colour.Length != 7)
+            {
+                colour = "no colour";
+                return;
+            }
+            string best = null;
+            double bestGap = double.MaxValue;
+            foreach (Line l in found)
+            {
+                foreach (string[] c in l.Colours)
+                {
+                    if (string.Equals(c[1], tray.Colour, StringComparison.OrdinalIgnoreCase) ||
+                        (c[2].Length > 0 && string.Equals(c[2], tray.Colour, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        colour = c[0];
+                        return;
+                    }
+                    double gap = Gap(c[1], tray.Colour);
+                    if (gap < bestGap)
+                    {
+                        bestGap = gap;
+                        best = c[0];
+                    }
+                }
+            }
+            if (best != null && bestGap <= NearColour)
+            {
+                colour = best;
+                near = true;
+                return;
+            }
+            colour = tray.Colour;
+        }
+
+        /** "PLA Basic - Pink", with "about" when the colour was set by hand and is only near one. */
+        public static string Label(AmsTrayView tray)
+        {
+            string line, colour;
+            bool near;
+            Name(tray, out line, out colour, out near);
+            return line + " - " + (near ? "about " + colour : colour);
+        }
+
+        static readonly System.Text.RegularExpressions.Regex Code =
+            new System.Text.RegularExpressions.Regex(@"\s*\(#[0-9A-Fa-f]{6}\)");
+        static readonly System.Text.RegularExpressions.Regex Maker =
+            new System.Text.RegularExpressions.Regex(@"\bBambu (?=(PLA|PETG|ABS|ASA|TPU|PA|PC|PVA|Support)\b)");
+
+        /** A swap-sheet line as people read it: no colour codes, "PLA Basic" rather than "Bambu PLA Basic". */
+        public static string Plain(string text)
+        {
+            return Maker.Replace(Code.Replace(text, ""), "");
+        }
+    }
+
+    /**
+     * The AMS against the swap sheet, the same way the Printer panel checks it
+     * (src/lib/amsCheck.ts): what each slot should hold before printing and after
+     * each pause, against what the printer reports.
+     */
+    static class AmsCheck
+    {
+        /** Colours this close (distance in RGB) count as the same spool colour. */
+        public const int SameColour = 48;
+        static readonly System.Text.RegularExpressions.Regex SlotLine =
+            new System.Text.RegularExpressions.Regex(@"^Slot (\d+): (.+)$");
+        static readonly System.Text.RegularExpressions.Regex SpoolText =
+            new System.Text.RegularExpressions.Regex(@"^(.*?)\s*\((#[0-9A-Fa-f]{6})\)\s*$");
+
+        public static string HexColour(string raw)
+        {
+            string text = (raw ?? "").Trim().TrimStart('#');
+            if ((text.Length != 6 && text.Length != 8) || !System.Text.RegularExpressions.Regex.IsMatch(text, "^[0-9A-Fa-f]+$")) return "";
+            return "#" + text.Substring(0, 6).ToUpperInvariant();
+        }
+
+        static SpoolWant Spool(int slot, string text)
+        {
+            SpoolWant spool = new SpoolWant();
+            spool.Slot = slot;
+            System.Text.RegularExpressions.Match match = SpoolText.Match(text.Trim());
+            spool.Name = SpoolNames.Plain(match.Success ? match.Groups[1].Value.Trim() : text.Trim());
+            spool.Colour = match.Success ? match.Groups[2].Value.ToUpperInvariant() : "";
+            return spool;
+        }
+
+        /** What each slot should hold once `done` pauses have been swapped. */
+        public static List<SpoolWant> Wanted(SwapSheet sheet, int done)
+        {
+            SortedDictionary<int, SpoolWant> wanted = new SortedDictionary<int, SpoolWant>();
+            foreach (string line in sheet.Load)
+            {
+                System.Text.RegularExpressions.Match match = SlotLine.Match(line.Trim());
+                if (match.Success) wanted[int.Parse(match.Groups[1].Value)] = Spool(int.Parse(match.Groups[1].Value), match.Groups[2].Value);
+            }
+            for (int i = 0; i < Math.Min(done, sheet.Pauses.Count); i++)
+            {
+                foreach (string line in sheet.Pauses[i].Lines)
+                {
+                    System.Text.RegularExpressions.Match match = SlotLine.Match(line.Trim());
+                    if (!match.Success) continue;
+                    string text = match.Groups[2].Value;
+                    int arrow = text.LastIndexOf(" -> ");
+                    if (arrow < 0) continue;
+                    int slot = int.Parse(match.Groups[1].Value);
+                    wanted[slot] = Spool(slot, text.Substring(arrow + 4));
+                }
+            }
+            return new List<SpoolWant>(wanted.Values);
+        }
+
+        public static bool SameSpoolColour(string a, string b)
+        {
+            if (a.Length != 7 || b.Length != 7) return false;
+            Color x = ColorTranslator.FromHtml(a);
+            Color y = ColorTranslator.FromHtml(b);
+            int dr = x.R - y.R, dg = x.G - y.G, db = x.B - y.B;
+            return Math.Sqrt(dr * dr + dg * dg + db * db) <= SameColour;
+        }
+
+        /** What a tray holds, in a few words. */
+        public static string TrayLabel(AmsTrayView tray)
+        {
+            if (tray == null) return "no such slot";
+            if (tray.Empty) return "empty";
+            return SpoolNames.Label(tray);
+        }
+
+        /** The check for where the printer is, or null when there is no sheet or nothing known of the AMS. */
+        public static AmsCheckResult Run(SwapSheet sheet, List<AmsUnitView> ams, string state, int layer)
+        {
+            if (sheet == null || ams == null || ams.Count == 0) return null;
+            AmsCheckResult result = new AmsCheckResult();
+            SwapPause here = state == "PAUSE" ? sheet.PauseAt(layer) : null;
+            if (here != null)
+            {
+                result.Phase = "pause";
+                result.Pause = here.Number;
+            }
+            else if (state == "PREPARE" || layer <= 1)
+            {
+                result.Phase = "start";
+            }
+            else
+            {
+                result.Phase = "printing";
+                foreach (SwapPause pause in sheet.Pauses) if (layer >= pause.Layer) result.Pause++;
+            }
+            Dictionary<int, AmsTrayView> trays = new Dictionary<int, AmsTrayView>();
+            foreach (AmsUnitView unit in ams) foreach (AmsTrayView tray in unit.Trays) trays[tray.Slot] = tray;
+            result.Ok = true;
+            foreach (SpoolWant want in Wanted(sheet, result.Pause))
+            {
+                SlotRow row = new SlotRow();
+                row.Want = want;
+                trays.TryGetValue(want.Slot, out row.Have);
+                if (row.Have == null) row.Problem = "the AMS has no such slot";
+                else if (row.Have.Empty) row.Problem = "the slot is empty";
+                else if (row.Have.Colour.Length == 0) row.Problem = "the printer does not say its colour";
+                else if (want.Colour.Length > 0 && !SameSpoolColour(want.Colour, row.Have.Colour))
+                    row.Problem = "it holds " + TrayLabel(row.Have);
+                row.Ok = row.Problem.Length == 0;
+                if (!row.Ok) result.Ok = false;
+                result.Rows.Add(row);
+            }
+            return result.Rows.Count > 0 ? result : null;
+        }
+    }
+
+    class SwapPause
+    {
+        public int Number;
+        public int Layer;
+        public List<string> Lines = new List<string>();
+    }
+
+    /** The swap sheet HueJob writes, read the same way the Printer panel reads it. */
+    class SwapSheet
+    {
+        public List<string> Load = new List<string>();
+        public List<SwapPause> Pauses = new List<SwapPause>();
+
+        static readonly System.Text.RegularExpressions.Regex Header =
+            new System.Text.RegularExpressions.Regex(@"^Pause (\d+) at ([\d.]+) mm \(layer (\d+)\):$");
+
+        public static SwapSheet Parse(List<string> lines)
+        {
+            SwapSheet sheet = new SwapSheet();
+            SwapPause current = null;
+            foreach (string raw in lines)
+            {
+                string line = raw.Trim();
+                System.Text.RegularExpressions.Match header = Header.Match(line);
+                if (header.Success)
+                {
+                    current = new SwapPause();
+                    current.Number = int.Parse(header.Groups[1].Value);
+                    current.Layer = int.Parse(header.Groups[3].Value);
+                    sheet.Pauses.Add(current);
+                }
+                else if (line.Length > 0 && !line.StartsWith("Load") && line != "No pauses needed.")
+                {
+                    (current != null ? current.Lines : sheet.Load).Add(line);
+                }
+            }
+            return sheet;
+        }
+
+        /** The pause the printer stopped at: printers count the layer before it, or the one in it. */
+        public SwapPause PauseAt(int layer)
+        {
+            SwapPause best = null;
+            foreach (SwapPause pause in Pauses)
+            {
+                int gap = Math.Abs(pause.Layer - layer);
+                if (gap <= 2 && (best == null || gap < Math.Abs(best.Layer - layer))) best = pause;
+            }
+            return best;
+        }
+
+        public SwapPause NextPause(int layer)
+        {
+            foreach (SwapPause pause in Pauses) if (pause.Layer > layer + 1) return pause;
+            return null;
+        }
+    }
+
+    /**
+     * The alarm sounds: the page's, made here from the same notes (sounds.json);
+     * files in the "my sounds" folder beside the settings in AppData
+     * ("local:<file>"); or a sound file picked on this PC.
+     *
+     * The helper neither carries sound files nor downloads them. Windows
+     * Defender's cloud model flagged builds that did either as a trojan, along
+     * with reading print files off the printer, which matters more.
+     */
+    static class Sounds
+    {
+        public const string FileSound = "file";
+        public const string LocalPrefix = "local:";
+        public static List<KeyValuePair<string, string>> Choices = new List<KeyValuePair<string, string>>();
+        static readonly List<KeyValuePair<string, string>> builtIn = new List<KeyValuePair<string, string>>();
+        static readonly Dictionary<string, object[]> notes = new Dictionary<string, object[]>();
+        static readonly Dictionary<string, double> lengths = new Dictionary<string, double>();
+        static SoundPlayer player;
+        const int Rate = 22050;
+        /** Sounds of this PC's own, picked in the window's "Sounds folder". */
+        public static readonly string LocalFolder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HueJobPrinterHelper", "my sounds");
+        static readonly System.Text.RegularExpressions.Regex SoundName = new System.Text.RegularExpressions.Regex(
+            @"^[\p{L}\p{N}_ .()'&,+-]{1,80}\.(mp3|wav)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+        static extern int mciSendString(string command, StringBuilder result, int length, IntPtr callback);
+
+        static Sounds()
+        {
+            try
+            {
+                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("sounds.json"))
+                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    object[] all = new JavaScriptSerializer().DeserializeObject(reader.ReadToEnd()) as object[];
+                    foreach (object item in all)
+                    {
+                        Dictionary<string, object> sound = (Dictionary<string, object>)item;
+                        string id = Convert.ToString(sound["id"]);
+                        builtIn.Add(new KeyValuePair<string, string>(id, Convert.ToString(sound["label"])));
+                        notes[id] = (object[])sound["notes"];
+                        lengths[id] = Convert.ToDouble(sound["length"]);
+                    }
+                }
+            }
+            catch
+            {
+                // Without the table only sound files play.
+            }
+            Refresh();
+        }
+
+        /** Lists the sounds again: the page's, then this PC's folder. */
+        public static void Refresh()
+        {
+            List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>(builtIn);
+            foreach (string file in Files(LocalFolder))
+                list.Add(new KeyValuePair<string, string>(LocalPrefix + file, Label(file)));
+            Choices = list;
+        }
+
+        static List<string> Files(string folder)
+        {
+            List<string> files = new List<string>();
+            try
+            {
+                if (!Directory.Exists(folder)) return files;
+                foreach (string path in Directory.GetFiles(folder))
+                {
+                    string name = Path.GetFileName(path);
+                    if (SoundName.IsMatch(name)) files.Add(name);
+                }
+            }
+            catch
+            {
+                // An unreadable folder offers nothing.
+            }
+            files.Sort(StringComparer.OrdinalIgnoreCase);
+            return files;
+        }
+
+        /** "heal_jingle-2.mp3" -> "heal jingle 2", as scripts/list-sounds.mjs names them. */
+        static string Label(string file)
+        {
+            string name = Path.GetFileNameWithoutExtension(file);
+            name = System.Text.RegularExpressions.Regex.Replace(name, "[-_]+", " ");
+            return System.Text.RegularExpressions.Regex.Replace(name, @"\s+", " ").Trim();
+        }
+
+
+        public static bool Known(string id)
+        {
+            if (notes.ContainsKey(id)) return true;
+            foreach (KeyValuePair<string, string> choice in Choices) if (choice.Key == id) return true;
+            return false;
+        }
+
+        /** Plays a sound once; volume 0 to 100, squared like the page's slider. */
+        public static void Play(string id, string file, int volume)
+        {
+            double gain = Math.Max(0, Math.Min(100, volume)) / 100.0;
+            gain *= gain;
+            if (id.StartsWith(LocalPrefix))
+            {
+                file = Path.Combine(LocalFolder, Path.GetFileName(id.Substring(LocalPrefix.Length)));
+                id = FileSound;
+            }
+            if (id == FileSound)
+            {
+                if (string.IsNullOrEmpty(file) || !System.IO.File.Exists(file)) return;
+                mciSendString("close huejobsound", null, 0, IntPtr.Zero);
+                if (mciSendString("open \"" + file + "\" type mpegvideo alias huejobsound", null, 0, IntPtr.Zero) != 0) return;
+                mciSendString("setaudio huejobsound volume to " + (int)Math.Round(gain * 1000), null, 0, IntPtr.Zero);
+                mciSendString("play huejobsound", null, 0, IntPtr.Zero);
+                return;
+            }
+            if (!notes.ContainsKey(id)) id = "chime";
+            if (!notes.ContainsKey(id)) return;
+            try
+            {
+                byte[] wav = Render(id, gain * 0.6);
+                if (player != null) player.Stop();
+                player = new SoundPlayer(new MemoryStream(wav));
+                player.Play();
+            }
+            catch
+            {
+                // No sound device: the alarm window still shows.
+            }
+        }
+
+        /** The notes mixed into a 16-bit WAV, shaped like the browser's oscillators. */
+        public static byte[] Render(string id, double master)
+        {
+            double seconds = lengths[id];
+            foreach (object n in notes[id])
+            {
+                object[] note = (object[])n;
+                seconds = Math.Max(seconds, Convert.ToDouble(note[2]) + Convert.ToDouble(note[3]));
+            }
+            int count = (int)((seconds + 0.1) * Rate);
+            double[] mix = new double[count];
+            foreach (object n in notes[id])
+            {
+                object[] note = (object[])n;
+                string wave = Convert.ToString(note[0]);
+                double from = Convert.ToDouble(note[1]);
+                double start = Convert.ToDouble(note[2]);
+                double length = Convert.ToDouble(note[3]);
+                double level = Convert.ToDouble(note[4]);
+                double to = note.Length > 5 && note[5] != null ? Convert.ToDouble(note[5]) : from;
+                int first = (int)(start * Rate);
+                int last = Math.Min(count, (int)((start + length) * Rate));
+                double phase = 0;
+                for (int i = first; i < last; i++)
+                {
+                    double t = (double)(i - first) / Rate;
+                    double f = from + (to - from) * t / length;
+                    phase += f / Rate;
+                    phase -= Math.Floor(phase);
+                    double v;
+                    switch (wave)
+                    {
+                        case "square": v = phase < 0.5 ? 1 : -1; break;
+                        case "sawtooth": v = 2 * phase - 1; break;
+                        case "triangle": v = 4 * Math.Abs(phase - 0.5) - 1; break;
+                        default: v = Math.Sin(2 * Math.PI * phase); break;
+                    }
+                    double envelope = t < 0.015
+                        ? 0.0001 * Math.Pow(level / 0.0001, t / 0.015)
+                        : level * Math.Pow(0.0001 / level, (t - 0.015) / Math.Max(0.001, length - 0.015));
+                    mix[i] += v * envelope;
+                }
+            }
+            MemoryStream output = new MemoryStream();
+            BinaryWriter w = new BinaryWriter(output);
+            w.Write(Encoding.ASCII.GetBytes("RIFF"));
+            w.Write(36 + count * 2);
+            w.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
+            w.Write(16);
+            w.Write((short)1);
+            w.Write((short)1);
+            w.Write(Rate);
+            w.Write(Rate * 2);
+            w.Write((short)2);
+            w.Write((short)16);
+            w.Write(Encoding.ASCII.GetBytes("data"));
+            w.Write(count * 2);
+            foreach (double sample in mix)
+            {
+                double v = Math.Max(-1, Math.Min(1, sample * master));
+                w.Write((short)(v * 32767));
+            }
+            w.Flush();
+            return output.ToArray();
+        }
+    }
+
+    // ---- The look ------------------------------------------------------------------------
+
+    /** HueJob's look: the staff site's dark palette, square corners and monospace type. */
+    static class Theme
+    {
+        public static readonly Color Bg = Color.FromArgb(9, 9, 12);
+        public static readonly Color Panel = Color.FromArgb(16, 16, 20);
+        public static readonly Color Raised = Color.FromArgb(24, 24, 30);
+        public static readonly Color Line = Color.FromArgb(39, 39, 48);
+        public static readonly Color Fg = Color.FromArgb(231, 231, 236);
+        public static readonly Color Dim = Color.FromArgb(155, 155, 171);
+        public static readonly Color Accent = Color.FromArgb(247, 229, 51);
+        public static readonly Color AccentInk = Color.FromArgb(32, 30, 3);
+        public static readonly Color Ok = Color.FromArgb(74, 222, 128);
+        public static readonly Color Warn = Color.FromArgb(255, 162, 46);
+        public static readonly Color Bad = Color.FromArgb(255, 92, 92);
+        public static readonly Font Mono = MakeFont(9f, FontStyle.Regular);
+        public static readonly Font MonoBold = MakeFont(9f, FontStyle.Bold);
+        public static readonly Font Small = MakeFont(8f, FontStyle.Regular);
+        public static readonly Font SmallBold = MakeFont(8f, FontStyle.Bold);
+        public static readonly Font Heading = MakeFont(11f, FontStyle.Bold);
+        public static readonly Font Title = MakeFont(13f, FontStyle.Bold);
+
+        static Font MakeFont(float size, FontStyle style)
+        {
+            foreach (string name in new[] { "Cascadia Mono", "Consolas" })
+            {
+                Font font = new Font(name, size, style);
+                if (font.Name == name) return font;
+                font.Dispose();
+            }
+            return new Font(FontFamily.GenericMonospace, size, style);
+        }
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        /** Styles a form and everything on it, with a dark title bar on Windows 10 and 11. */
+        public static void Apply(Form form)
+        {
+            form.BackColor = Bg;
+            form.ForeColor = Fg;
+            form.Font = Mono;
+            form.HandleCreated += delegate
+            {
+                int on = 1;
+                try
+                {
+                    if (DwmSetWindowAttribute(form.Handle, 20, ref on, 4) != 0) DwmSetWindowAttribute(form.Handle, 19, ref on, 4);
+                }
+                catch
+                {
+                    // An older Windows keeps its own title bar.
+                }
+            };
+            Style(form);
+        }
+
+        public static void Style(Control parent)
+        {
+            foreach (Control control in parent.Controls)
+            {
+                if (control is TextBox)
+                {
+                    control.BackColor = Raised;
+                    control.ForeColor = Fg;
+                    ((TextBox)control).BorderStyle = BorderStyle.FixedSingle;
+                }
+                else if (control is Button)
+                {
+                    Flat((Button)control, "primary".Equals(control.Tag));
+                }
+                else if (control is ComboBox)
+                {
+                    Combo((ComboBox)control);
+                }
+                else if (control is Label && !"keep".Equals(control.Tag))
+                {
+                    control.ForeColor = "dim".Equals(control.Tag) ? Dim : Fg;
+                }
+                Style(control);
+            }
+        }
+
+        public static void Flat(Button button, bool primary)
+        {
+            button.FlatStyle = FlatStyle.Flat;
+            button.UseVisualStyleBackColor = false;
+            button.Cursor = Cursors.Hand;
+            button.BackColor = primary ? Accent : Raised;
+            button.ForeColor = primary ? AccentInk : Fg;
+            button.FlatAppearance.BorderColor = primary ? Accent : Line;
+            button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(255, 240, 110) : Line;
+            button.FlatAppearance.MouseDownBackColor = primary ? Color.FromArgb(220, 204, 40) : Panel;
+            button.Font = primary ? MonoBold : Mono;
+        }
+
+        public static Button MakeButton(string text, bool primary)
+        {
+            Button button = new Button();
+            button.Text = text;
+            if (primary) button.Tag = "primary";
+            Flat(button, primary);
+            return button;
+        }
+
+        /** A drop-down list drawn dark, the list too. */
+        public static void Combo(ComboBox box)
+        {
+            if (box.DrawMode != DrawMode.Normal) return;
+            box.FlatStyle = FlatStyle.Flat;
+            box.BackColor = Raised;
+            box.ForeColor = Fg;
+            box.DrawMode = DrawMode.OwnerDrawFixed;
+            box.ItemHeight = 20;
+            box.DrawItem += delegate (object sender, DrawItemEventArgs e)
+            {
+                if (e.Index < 0) return;
+                bool selected = (e.State & DrawItemState.Selected) != 0;
+                using (SolidBrush back = new SolidBrush(selected ? Line : Raised)) e.Graphics.FillRectangle(back, e.Bounds);
+                Rectangle text = new Rectangle(e.Bounds.X + 4, e.Bounds.Y, e.Bounds.Width - 6, e.Bounds.Height);
+                TextRenderer.DrawText(e.Graphics, box.GetItemText(box.Items[e.Index]), box.Font, text, Fg,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            };
+        }
+
+        public static Color Parse(string hex)
+        {
+            try { return hex != null && hex.Length == 7 ? ColorTranslator.FromHtml(hex) : Color.Empty; }
+            catch { return Color.Empty; }
+        }
+
+        /** A colour swatch; striped when there is no colour (an empty slot). */
+        public static void Swatch(Graphics g, Rectangle rect, string hex)
+        {
+            Color colour = Parse(hex);
+            if (colour.IsEmpty)
+            {
+                using (System.Drawing.Drawing2D.HatchBrush hatch = new System.Drawing.Drawing2D.HatchBrush(
+                    System.Drawing.Drawing2D.HatchStyle.WideUpwardDiagonal, Line, Raised))
+                    g.FillRectangle(hatch, rect);
+            }
+            else
+            {
+                using (SolidBrush fill = new SolidBrush(colour)) g.FillRectangle(fill, rect);
+            }
+            using (Pen border = new Pen(Line)) g.DrawRectangle(border, rect);
+        }
+
+        /** Draws text wrapped to a width, or only measures it when g is null; returns its height. */
+        public static int Text(Graphics g, string text, Font font, Color colour, int x, int y, int width)
+        {
+            if (string.IsNullOrEmpty(text)) return 0;
+            TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.Left;
+            Size size = TextRenderer.MeasureText(text, font, new Size(Math.Max(20, width), int.MaxValue), flags);
+            if (g != null) TextRenderer.DrawText(g, text, font, new Rectangle(x, y, Math.Max(20, width), size.Height), colour, flags);
+            return size.Height;
+        }
+    }
+
+    /** An on/off switch with its words beside it. */
+    class ToggleSwitch : CheckBox
+    {
+        public ToggleSwitch()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+            ForeColor = Theme.Fg;
+        }
+
+        protected override void OnCheckedChanged(EventArgs e)
+        {
+            base.OnCheckedChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            using (SolidBrush back = new SolidBrush(Parent != null ? Parent.BackColor : Theme.Bg)) g.FillRectangle(back, ClientRectangle);
+            Rectangle track = new Rectangle(0, 3, 30, 16);
+            using (SolidBrush fill = new SolidBrush(Checked ? Theme.Accent : Theme.Line)) g.FillRectangle(fill, track);
+            Rectangle knob = new Rectangle(Checked ? track.Right - 14 : track.X + 2, track.Y + 2, 12, 12);
+            using (SolidBrush fill = new SolidBrush(Checked ? Theme.AccentInk : Theme.Dim)) g.FillRectangle(fill, knob);
+            Theme.Text(g, Text, Font, Enabled ? ForeColor : Theme.Dim, 40, 3, Width - 40);
+            if (Focused && ShowFocusCues)
+                using (Pen focus = new Pen(Theme.Accent)) g.DrawRectangle(focus, track.X, track.Y, track.Width - 1, track.Height - 1);
+        }
+
+        /** The height its words need at its width. */
+        public int Fit()
+        {
+            Height = Math.Max(22, Theme.Text(null, Text, Font, ForeColor, 0, 0, Width - 40) + 6);
+            return Height;
+        }
+    }
+
+    /** A flat slider from 0 to 100. */
+    class Slider : Control
+    {
+        int value;
+        public event EventHandler ValueChanged;
+
+        public Slider()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
+            Cursor = Cursors.Hand;
+            Height = 24;
+        }
+
+        public int Value
+        {
+            get { return value; }
+            set
+            {
+                int next = Math.Max(0, Math.Min(100, value));
+                if (next == this.value) return;
+                this.value = next;
+                Invalidate();
+                if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            using (SolidBrush back = new SolidBrush(Parent != null ? Parent.BackColor : Theme.Bg)) g.FillRectangle(back, ClientRectangle);
+            int x = 6 + (int)Math.Round((Width - 12) * value / 100.0);
+            int mid = Height / 2;
+            using (SolidBrush line = new SolidBrush(Theme.Line)) g.FillRectangle(line, 6, mid - 2, Width - 12, 4);
+            using (SolidBrush fill = new SolidBrush(Theme.Accent)) g.FillRectangle(fill, 6, mid - 2, x - 6, 4);
+            using (SolidBrush knob = new SolidBrush(Focused ? Theme.Accent : Theme.Fg)) g.FillRectangle(knob, x - 5, mid - 8, 10, 16);
+        }
+
+        void SetFrom(int x)
+        {
+            Value = (int)Math.Round(100.0 * (x - 6) / Math.Max(1, Width - 12));
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            Focus();
+            SetFrom(e.X);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (e.Button == MouseButtons.Left) SetFrom(e.X);
+        }
+
+        protected override bool IsInputKey(Keys key)
+        {
+            return key == Keys.Left || key == Keys.Right || key == Keys.Up || key == Keys.Down || base.IsInputKey(key);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Down) Value -= 5;
+            if (e.KeyCode == Keys.Right || e.KeyCode == Keys.Up) Value += 5;
+        }
+
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+    }
+
+    // ---- The alarm window and the AMS check ----------------------------------------------------
+
+    /** What the alarm window shows. */
+    class Alert
+    {
+        public string Key = "";
+        /** "alarm" (a pause or a failed print), "check" (the AMS before printing) or "finish". */
+        public string Kind = "";
+        public string PrinterId = "";
+        public string Heading = "";
+        public string Text = "";
+        public AmsCheckResult Check;
+        /** The printer waits to be resumed (or will, once the pause asked for lands). */
+        public bool CanResume;
+        /** Seconds until the helper resumes by itself, or -1. */
+        public int AutoIn = -1;
+    }
+
+    /** What the helper's AMS check is doing for one printer. */
+    class GateState
+    {
+        public string Job = "";
+        public bool StartDone;
+        public bool PausedByUs;
+        public int PauseTries;
+        public DateTime PauseSentAt = DateTime.MinValue;
+        public bool ResumeWhenPaused;
+        public string AutoKey = "";
+        public DateTime AutoAt = DateTime.MinValue;
+        public DateTime ResumeSentAt = DateTime.MinValue;
+        // Worked out on each update:
+        public string Phase = "";
+        public int Pause;
+        public bool Waiting;
+        public bool Holding;
+        public bool Ok;
+        public int AutoIn = -1;
+        public AmsCheckResult Check;
+    }
+
+    /**
+     * Holds a print for the AMS check: pauses the printer before the first layer
+     * until the spools are confirmed, and at each of the print's own pauses waits
+     * for the swap to be confirmed. With auto-confirm it resumes by itself, after
+     * a short countdown, once every slot matches.
+     */
+    class AmsGate
+    {
+        public const int AutoSeconds = 10;
+        readonly Dictionary<string, GateState> states = new Dictionary<string, GateState>();
+
+        public GateState Update(PrinterView v, Settings settings, Func<string, bool> send)
+        {
+            GateState st;
+            if (!states.TryGetValue(v.Id, out st) || st.Job != v.File)
+            {
+                st = new GateState();
+                st.Job = v.File;
+                states[v.Id] = st;
+            }
+            st.Phase = "";
+            st.Waiting = false;
+            st.Holding = false;
+            st.AutoIn = -1;
+            st.Check = null;
+            bool paused = v.State == "PAUSE";
+            bool active = v.State == "PREPARE" || v.State == "RUNNING" || paused;
+            if (!v.Connected || !active) return st;
+            if (v.State == "RUNNING" && v.Layer >= 2) st.StartDone = true;
+            // A start check confirmed while the pause asked for had not landed yet: resume once it does.
+            if (paused && st.ResumeWhenPaused && v.Layer <= 1)
+            {
+                st.ResumeWhenPaused = false;
+                if (send("resume")) st.ResumeSentAt = DateTime.UtcNow;
+            }
+            if (!settings.CheckAms || v.Sheet == null) return st;
+            AmsCheckResult check = AmsCheck.Run(v.Sheet, v.Ams, v.State, v.Layer);
+            st.Check = check;
+            if (check == null) return st;
+            st.Ok = check.Ok;
+            DateTime now = DateTime.UtcNow;
+            if (check.Phase == "start")
+            {
+                if (st.StartDone) return st;
+                st.Phase = "start";
+                st.Waiting = paused;
+                st.Holding = (settings.PauseAtStart && HelperBuild.CanControl) || !check.Ok;
+                if (check.Ok && settings.AutoConfirm && HelperBuild.CanControl && !paused && !st.PausedByUs)
+                {
+                    // Everything matches before the printer has stopped: nothing to hold it for.
+                    st.StartDone = true;
+                    st.Holding = false;
+                    return st;
+                }
+                if (settings.PauseAtStart && HelperBuild.CanControl && !paused && st.PauseTries < 4 && (now - st.PauseSentAt).TotalSeconds > 20)
+                {
+                    // Printers can turn a pause down while getting ready; it is asked again until it lands.
+                    if (send("pause"))
+                    {
+                        st.PauseSentAt = now;
+                        st.PauseTries++;
+                        st.PausedByUs = true;
+                    }
+                }
+            }
+            else if (check.Phase == "pause")
+            {
+                st.StartDone = true;
+                st.Phase = "pause";
+                st.Pause = check.Pause;
+                st.Waiting = true;
+                st.Holding = true;
+            }
+            else
+            {
+                st.AutoKey = "";
+                return st;
+            }
+            // Resuming by itself: a countdown once everything matches, started again if a slot changes.
+            string key = st.Phase + ":" + st.Pause;
+            if (settings.AutoConfirm && HelperBuild.CanControl && check.Ok && paused && (now - st.ResumeSentAt).TotalSeconds > 15)
+            {
+                if (st.AutoKey != key)
+                {
+                    st.AutoKey = key;
+                    st.AutoAt = now.AddSeconds(AutoSeconds);
+                }
+                st.AutoIn = Math.Max(0, (int)Math.Ceiling((st.AutoAt - now).TotalSeconds));
+                if (now >= st.AutoAt) Resume(st, send);
+            }
+            else if (!check.Ok)
+            {
+                st.AutoKey = "";
+            }
+            return st;
+        }
+
+        void Resume(GateState st, Func<string, bool> send)
+        {
+            if (send("resume")) st.ResumeSentAt = DateTime.UtcNow;
+            if (st.Phase == "start") st.StartDone = true;
+            st.AutoKey = "";
+            st.AutoIn = -1;
+        }
+
+        /** Someone confirmed the spools: resume, or let the print go on if it has not stopped yet. */
+        public void Confirm(PrinterView v, Func<string, bool> send)
+        {
+            GateState st;
+            if (!states.TryGetValue(v.Id, out st)) st = new GateState();
+            if (v.State == "PAUSE")
+            {
+                st.Phase = v.Layer <= 1 && !st.StartDone ? "start" : "pause";
+                Resume(st, send);
+            }
+            else if (!st.StartDone)
+            {
+                st.StartDone = true;
+                // A pause was asked for and may still land; it is undone when it does.
+                if (st.PausedByUs) st.ResumeWhenPaused = true;
+            }
+        }
+
+        /** What HueJob is told, for its Printer panel. */
+        public static Dictionary<string, object> Snapshot(GateState st)
+        {
+            if (st == null || (st.Phase != "start" && st.Phase != "pause")) return null;
+            Dictionary<string, object> gate = new Dictionary<string, object>();
+            gate["phase"] = st.Phase;
+            gate["pause"] = st.Pause;
+            gate["waiting"] = st.Waiting;
+            gate["ok"] = st.Ok;
+            gate["autoResumeIn"] = st.AutoIn >= 0 ? (object)st.AutoIn : null;
+            return gate;
+        }
+    }
+
+    /** Decides when this PC's alarm sounds, the same way the Printer panel does. */
+    class LocalAlarm
+    {
+        readonly Dictionary<string, string> lastStates = new Dictionary<string, string>();
+        readonly HashSet<string> finished = new HashSet<string>();
+        readonly HashSet<string> acknowledged = new HashSet<string>();
+        public Alert Current;
+
+        static string Reason(int stage)
+        {
+            switch (stage)
+            {
+                // The same words as the Printer panel (pauseReason in printWatch.ts).
+                case 5: return "a pause in the print file";
+                case 6: return "the filament ran out";
+                case 16: return "paused from the printer or the app";
+                case 17: return "the front cover fell off";
+                case 20: return "a nozzle temperature problem";
+                case 21: return "a bed temperature problem";
+                case 23: return "the toolhead lost steps";
+                case 26: return "the AMS was lost";
+                case 27: return "the heatbreak fan is too slow";
+                case 30: return "a pause in the print file";
+                case 32: return "filament wrapped round the nozzle";
+                case 34: return "a problem with the first layer";
+                case 35: return "a clogged nozzle";
+                default: return null;
+            }
+        }
+
+        /** Updates from the printers; true when the alarm to show is a different one. */
+        public bool Update(List<PrinterView> printers, Dictionary<string, GateState> gates)
+        {
+            HashSet<string> waiting = new HashSet<string>();
+            Alert first = null;
+            foreach (PrinterView p in printers)
+            {
+                if (string.IsNullOrEmpty(p.State)) continue;
+                string before;
+                lastStates.TryGetValue(p.Id, out before);
+                lastStates[p.Id] = p.State;
+                GateState gate;
+                gates.TryGetValue(p.Id, out gate);
+                string key = null;
+                if (p.State == "FINISH")
+                {
+                    key = p.Id + ":FINISH:" + p.File;
+                    // Only a finish seen happening: starting next to a finished printer stays quiet.
+                    if (before != null && before != "FINISH" && before != "IDLE") finished.Add(key);
+                    if (!finished.Contains(key)) key = null;
+                }
+                else if (gate != null && gate.Phase == "start" && gate.Holding)
+                {
+                    key = p.Id + ":START:" + p.File;
+                }
+                else if (p.State == "PAUSE" || p.State == "FAILED")
+                {
+                    key = p.Id + ":" + p.State + ":" + p.File + ":" + (p.State == "PAUSE" ? p.Layer.ToString() : "");
+                }
+                if (key == null) continue;
+                waiting.Add(key);
+                if (first == null && !acknowledged.Contains(key)) first = Build(key, p, gate, printers.Count > 1);
+            }
+            acknowledged.RemoveWhere(delegate (string k) { return !waiting.Contains(k); });
+            finished.RemoveWhere(delegate (string k) { return !waiting.Contains(k); });
+            string old = Current != null ? Current.Key : "";
+            Current = first;
+            return (first != null ? first.Key : "") != old;
+        }
+
+        static Alert Build(string key, PrinterView p, GateState gate, bool several)
+        {
+            Alert alert = new Alert();
+            alert.Key = key;
+            alert.PrinterId = p.Id;
+            string on = several ? p.Name + ": " : "";
+            if (gate != null)
+            {
+                alert.Check = gate.Check;
+                alert.AutoIn = gate.AutoIn;
+            }
+            if (p.State == "FINISH")
+            {
+                alert.Kind = "finish";
+                alert.Heading = on + "The print finished";
+                alert.Text = p.File;
+                alert.Check = null;
+            }
+            else if (key.Contains(":START:"))
+            {
+                alert.Kind = "check";
+                alert.Heading = on + "Check the AMS before printing";
+                alert.Text = p.State == "PAUSE"
+                    ? "The printer is paused before the first layer until you confirm the spools."
+                    : gate.PausedByUs
+                        ? "The printer is getting ready; the helper has asked it to pause before the first layer."
+                        : "Check each slot holds the right spool before the print starts.";
+                alert.CanResume = HelperBuild.CanControl && (p.State == "PAUSE" || gate.PausedByUs);
+                if (!HelperBuild.CanControl && p.State == "PAUSE") alert.Text += "\n\nResume on the printer or in Bambu Handy once every slot shows OK.";
+            }
+            else if (p.State == "FAILED")
+            {
+                alert.Kind = "alarm";
+                alert.Heading = on + "The print stopped";
+                alert.Text = "The printer reports a failed print.";
+                alert.Check = null;
+            }
+            else
+            {
+                alert.Kind = "alarm";
+                alert.CanResume = HelperBuild.CanControl;
+                SwapPause pause = p.Sheet != null ? p.Sheet.PauseAt(p.Layer) : null;
+                string why = Reason(p.Stage);
+                alert.Heading = on + (pause != null ? "Swap now: pause " + pause.Number + ", layer " + pause.Layer : "The printer paused");
+                alert.Text = pause != null
+                    ? SpoolNames.Plain(string.Join("\n", pause.Lines.ToArray()))
+                    : p.Sheet == null
+                        ? "No swap sheet for this print." + (p.SheetError.Length > 0 ? "\n" + p.SheetError : "")
+                        : "No swap notes match this layer.";
+                if (why != null) alert.Text += "\n\nThe printer says: " + why + ".";
+                if (!HelperBuild.CanControl) alert.Text += "\n\nResume on the printer or in Bambu Handy once every slot shows OK.";
+            }
+            return alert;
+        }
+
+        public void Acknowledge()
+        {
+            if (Current == null) return;
+            acknowledged.Add(Current.Key);
+            finished.Remove(Current.Key);
+        }
+    }
+
+    /** The AMS check as a table: each slot, what the print wants, what is in it. */
+    class CheckTable : Control
+    {
+        List<SlotRow> rows = new List<SlotRow>();
+        const int RowHeight = 30;
+
+        public CheckTable()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        public void SetRows(List<SlotRow> list)
+        {
+            rows = list ?? new List<SlotRow>();
+            Height = rows.Count == 0 ? 0 : 22 + rows.Count * RowHeight;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.Panel);
+            if (rows.Count == 0) return;
+            int half = (Width - 90) / 2;
+            TextRenderer.DrawText(g, "SLOT", Theme.SmallBold, new Point(8, 4), Theme.Dim);
+            TextRenderer.DrawText(g, "THE PRINT WANTS", Theme.SmallBold, new Point(70, 4), Theme.Dim);
+            TextRenderer.DrawText(g, "THE AMS HAS", Theme.SmallBold, new Point(70 + half, 4), Theme.Dim);
+            int y = 22;
+            foreach (SlotRow row in rows)
+            {
+                using (Pen line = new Pen(Theme.Line)) g.DrawLine(line, 0, y, Width, y);
+                TextRenderer.DrawText(g, row.Want.Slot.ToString(), Theme.MonoBold, new Point(8, y + 7), Theme.Fg);
+                Theme.Swatch(g, new Rectangle(70, y + 6, 18, 18), row.Want.Colour);
+                TextRenderer.DrawText(g, row.Want.Name, Theme.Small, new Rectangle(94, y, half - 30, RowHeight), Theme.Fg,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                string have = AmsCheck.TrayLabel(row.Have);
+                Theme.Swatch(g, new Rectangle(70 + half, y + 6, 18, 18), row.Have != null && !row.Have.Empty ? row.Have.Colour : "");
+                TextRenderer.DrawText(g, have, Theme.Small, new Rectangle(94 + half, y, half - 40, RowHeight), Theme.Fg,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, row.Ok ? "OK" : "NO", Theme.MonoBold, new Rectangle(Width - 36, y, 30, RowHeight),
+                    row.Ok ? Theme.Ok : Theme.Bad, TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+                y += RowHeight;
+            }
+        }
+    }
+
+    /** The alarm on screen: what to do, the AMS check, and resuming the printer. */
+    class CheckForm : Form
+    {
+        readonly Label title = new Label();
+        readonly Label body = new Label();
+        readonly CheckTable table = new CheckTable();
+        readonly Label note = new Label();
+        readonly Button resume = Theme.MakeButton("Confirm and resume", true);
+        readonly Button stop = Theme.MakeButton("Stop the alarm only", false);
+        public event EventHandler ResumeClicked;
+        public event EventHandler StopClicked;
+        public string PrinterId = "";
+
+        public CheckForm()
+        {
+            Text = "HueJob printer helper";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            TopMost = true;
+            ShowInTaskbar = true;
+            StartPosition = FormStartPosition.CenterScreen;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            title.Font = Theme.Title;
+            title.Tag = "keep";
+            body.Font = Theme.Mono;
+            note.Tag = "keep";
+            Controls.Add(title);
+            Controls.Add(body);
+            Controls.Add(table);
+            Controls.Add(note);
+            Controls.Add(resume);
+            Controls.Add(stop);
+            resume.Click += delegate { if (ResumeClicked != null) ResumeClicked(this, EventArgs.Empty); };
+            stop.Click += delegate { if (StopClicked != null) StopClicked(this, EventArgs.Empty); };
+            Theme.Apply(this);
+            ClientSize = new Size(640, 300);
+        }
+
+        public void ShowAlert(Alert alert, bool activate)
+        {
+            PrinterId = alert.PrinterId;
+            title.Text = alert.Heading;
+            title.ForeColor = alert.Kind == "finish" ? Theme.Ok : alert.Check != null && alert.Check.Ok ? Theme.Accent : Theme.Warn;
+            body.Text = alert.Text;
+            table.SetRows(alert.Check != null ? alert.Check.Rows : null);
+            bool ok = alert.Check == null || alert.Check.Ok;
+            note.Text = alert.Check == null ? ""
+                : alert.AutoIn >= 0 ? "Every slot matches: resuming by itself in " + alert.AutoIn + " s."
+                : ok ? "Every slot matches the print."
+                : alert.CanResume ? "A slot does not match the print. Swap it, or resume anyway."
+                : "A slot does not match the print. Swap it, or pause the print on the printer to get time.";
+            note.ForeColor = ok ? Theme.Ok : Theme.Bad;
+            resume.Visible = alert.CanResume;
+            resume.Text = ok ? "Confirm and resume" : "Resume anyway";
+            Theme.Flat(resume, ok);
+            stop.Text = alert.Kind == "finish" ? "OK, stop the sound" : alert.CanResume ? "Stop the alarm only" : "Done, stop the alarm";
+            Arrange();
+            if (!Visible) Show();
+            if (activate)
+            {
+                WindowState = FormWindowState.Normal;
+                Activate();
+            }
+        }
+
+        void Arrange()
+        {
+            int w = ClientSize.Width - 40;
+            int y = 18;
+            title.SetBounds(20, y, w, Theme.Text(null, title.Text, title.Font, Color.Empty, 0, 0, w) + 4);
+            y = title.Bottom + 10;
+            body.SetBounds(20, y, w, Theme.Text(null, body.Text, body.Font, Color.Empty, 0, 0, w) + 4);
+            y = body.Bottom + 12;
+            table.SetBounds(20, y, w, table.Height);
+            if (table.Height > 0) y = table.Bottom + 10;
+            note.SetBounds(20, y, w, note.Text.Length > 0 ? Theme.Text(null, note.Text, note.Font, Color.Empty, 0, 0, w) + 4 : 0);
+            y = note.Bottom + 14;
+            int buttonWidth = resume.Visible ? (w - 10) / 2 : w;
+            resume.SetBounds(20, y, buttonWidth, 36);
+            stop.SetBounds(resume.Visible ? 30 + buttonWidth : 20, y, buttonWidth, 36);
+            ClientSize = new Size(ClientSize.Width, y + 36 + 18);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // Closing the window stops the alarm; it does not resume the printer.
+            if (e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                if (StopClicked != null) StopClicked(this, EventArgs.Empty);
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+    }
+
+    /** One printer in the window: its state, what is in its AMS and what to swap next. */
+    class PrinterCard : Control
+    {
+        public readonly PrinterSettings Printer;
+        public readonly Button Edit = Theme.MakeButton("Edit", false);
+        public readonly Button Remove = Theme.MakeButton("Remove", false);
+        public readonly Button Resume = Theme.MakeButton("Confirm and resume", true);
+        PrinterView view;
+        string error = "";
+        GateState gate;
+        const int Pad = 16;
+
+        public PrinterCard(PrinterSettings printer)
+        {
+            Printer = printer;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Panel;
+            ForeColor = Theme.Fg;
+            Font = Theme.Mono;
+            Margin = new Padding(0, 0, 0, 12);
+            Edit.Size = new Size(64, 26);
+            Remove.Size = new Size(80, 26);
+            Resume.Size = new Size(210, 32);
+            Resume.Visible = false;
+            Controls.Add(Edit);
+            Controls.Add(Remove);
+            Controls.Add(Resume);
+        }
+
+        public void Show(PrinterView v, string errorText, GateState g)
+        {
+            view = v;
+            error = errorText ?? "";
+            gate = g;
+            bool paused = v != null && v.Connected && v.State == "PAUSE";
+            Resume.Visible = paused && HelperBuild.CanControl;
+            bool ok = g == null || g.Check == null || g.Check.Ok;
+            Resume.Text = ok ? "Confirm and resume" : "Resume anyway";
+            Theme.Flat(Resume, ok);
+            Fit();
+            Invalidate();
+        }
+
+        public void Fit()
+        {
+            int height = Arrange(null);
+            if (Height != height) Height = height;
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            Fit();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
+            Color edge = gate != null && gate.Check != null && gate.Phase.Length > 0 ? (gate.Check.Ok ? Theme.Ok : Theme.Bad) : Theme.Line;
+            using (Pen border = new Pen(Theme.Line)) e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            using (SolidBrush strip = new SolidBrush(edge == Theme.Line ? Theme.Accent : edge)) e.Graphics.FillRectangle(strip, 0, 0, 3, Height);
+            Arrange(e.Graphics);
+        }
+
+        void StateOf(out string word, out Color colour)
+        {
+            if (view == null || !view.Connected) { word = "OFFLINE"; colour = Theme.Bad; return; }
+            switch (view.State)
+            {
+                case "RUNNING": word = "PRINTING"; colour = Theme.Accent; return;
+                case "PAUSE": word = "PAUSED"; colour = Theme.Warn; return;
+                case "PREPARE": word = "GETTING READY"; colour = Theme.Accent; return;
+                case "FINISH": word = "FINISHED"; colour = Theme.Ok; return;
+                case "FAILED": word = "FAILED"; colour = Theme.Bad; return;
+                case "": word = "CONNECTED"; colour = Theme.Dim; return;
+                default: word = "IDLE"; colour = Theme.Dim; return;
+            }
+        }
+
+        static string Duration(int minutes)
+        {
+            return minutes >= 60 ? (minutes / 60) + " h " + (minutes % 60) + " min" : minutes + " min";
+        }
+
+        string Detail()
+        {
+            if (view == null || !view.Connected) return error;
+            List<string> parts = new List<string>();
+            if (view.Layer >= 0 && view.TotalLayers > 0) parts.Add("layer " + view.Layer + " of " + view.TotalLayers);
+            if (view.Percent >= 0 && view.State == "RUNNING") parts.Add(view.Percent + "%");
+            if (view.RemainingMin > 0 && view.State == "RUNNING") parts.Add(Duration(view.RemainingMin) + " left");
+            return string.Join("  ·  ", parts.ToArray());
+        }
+
+        /** Lays the card out, drawing it when given a Graphics; returns the height it needs. */
+        int Arrange(Graphics g)
+        {
+            int w = Math.Max(200, Width - 2 * Pad);
+            Remove.Location = new Point(Width - Pad - Remove.Width, 12);
+            Edit.Location = new Point(Remove.Left - 6 - Edit.Width, 12);
+            int y = 14;
+            // Name and state.
+            Size nameSize = TextRenderer.MeasureText(Printer.Name, Theme.Heading);
+            if (g != null) TextRenderer.DrawText(g, Printer.Name, Theme.Heading, new Point(Pad, y), Theme.Fg);
+            string word;
+            Color colour;
+            StateOf(out word, out colour);
+            Size wordSize = TextRenderer.MeasureText(word, Theme.SmallBold);
+            Rectangle pill = new Rectangle(Pad + nameSize.Width + 8, y + 3, wordSize.Width + 6, wordSize.Height + 2);
+            if (g != null)
+            {
+                using (Pen p = new Pen(colour)) g.DrawRectangle(p, pill);
+                TextRenderer.DrawText(g, word, Theme.SmallBold, new Point(pill.X + 3, pill.Y + 1), colour);
+            }
+            y += nameSize.Height + 2;
+            y += Theme.Text(g, Printer.Ip + "  ·  " + Printer.Serial, Theme.Small, Theme.Dim, Pad, y, w) + 6;
+            string detail = Detail();
+            if (detail.Length > 0) y += Theme.Text(g, detail, Theme.Mono, view != null && view.Connected ? Theme.Fg : Theme.Bad, Pad, y, w) + 4;
+            if (view != null && view.Connected && view.TotalLayers > 0 && view.Layer >= 0 && (view.State == "RUNNING" || view.State == "PAUSE"))
+            {
+                if (g != null)
+                {
+                    using (SolidBrush back = new SolidBrush(Theme.Line)) g.FillRectangle(back, Pad, y, w, 6);
+                    using (SolidBrush fill = new SolidBrush(view.State == "PAUSE" ? Theme.Warn : Theme.Accent))
+                        g.FillRectangle(fill, Pad, y, (int)(w * Math.Min(1.0, view.Layer / (double)view.TotalLayers)), 6);
+                }
+                y += 12;
+            }
+            if (view != null && view.Connected && view.File.Length > 0) y += Theme.Text(g, view.File, Theme.Small, Theme.Dim, Pad, y, w) + 4;
+
+            // The AMS, slot by slot, marked against the check.
+            if (view != null && view.Connected && view.Ams.Count > 0)
+            {
+                Dictionary<int, SlotRow> verdict = new Dictionary<int, SlotRow>();
+                if (gate != null && gate.Check != null) foreach (SlotRow row in gate.Check.Rows) verdict[row.Want.Slot] = row;
+                foreach (AmsUnitView unit in view.Ams)
+                {
+                    y += 6;
+                    y += Theme.Text(g, "AMS " + (unit.Unit + 1), Theme.SmallBold, Theme.Dim, Pad, y, w) + 2;
+                    int tileW = (w - 3 * 8) / 4;
+                    const int tileH = 54;
+                    foreach (AmsTrayView tray in unit.Trays)
+                    {
+                        Rectangle tile = new Rectangle(Pad + tray.Tray * (tileW + 8), y, tileW, tileH);
+                        if (g != null)
+                        {
+                            SlotRow row;
+                            bool known = verdict.TryGetValue(tray.Slot, out row);
+                            using (SolidBrush back = new SolidBrush(Theme.Raised)) g.FillRectangle(back, tile);
+                            using (Pen border = new Pen(known ? (row.Ok ? Theme.Ok : Theme.Bad) : Theme.Line)) g.DrawRectangle(border, tile);
+                            Theme.Swatch(g, new Rectangle(tile.X + 8, tile.Y + 8, 26, 26), tray.Empty ? "" : tray.Colour);
+                            TextRenderer.DrawText(g, "SLOT " + tray.Slot, Theme.SmallBold, new Point(tile.X + 42, tile.Y + 7), Theme.Fg);
+                            string line = "empty", colourName = "";
+                            bool near = false;
+                            if (!tray.Empty) SpoolNames.Name(tray, out line, out colourName, out near);
+                            TextRenderer.DrawText(g, line, Theme.Small, new Rectangle(tile.X + 42, tile.Y + 22, tileW - 46, 14), Theme.Dim,
+                                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                            TextRenderer.DrawText(g, (near ? "~" : "") + colourName, Theme.SmallBold, new Rectangle(tile.X + 8, tile.Y + 38, tileW - 12, 14),
+                                Theme.Fg, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                            if (known)
+                                TextRenderer.DrawText(g, row.Ok ? "OK" : "NO", Theme.SmallBold, new Rectangle(tile.Right - 30, tile.Y + 6, 24, 14),
+                                    row.Ok ? Theme.Ok : Theme.Bad, TextFormatFlags.Right);
+                        }
+                    }
+                    y += tileH + 2;
+                }
+            }
+
+            // The check in words.
+            if (gate != null && gate.Check != null)
+            {
+                AmsCheckResult check = gate.Check;
+                string when = check.Phase == "start" ? "Before printing" : check.Phase == "pause" ? "After pause " + check.Pause : "Now";
+                y += 8;
+                y += Theme.Text(g, when + ": " + (check.Ok ? "the AMS matches the print." : "the AMS does not match the print."),
+                    Theme.MonoBold, check.Ok ? Theme.Ok : Theme.Bad, Pad, y, w) + 2;
+                foreach (SlotRow row in check.Rows)
+                    if (!row.Ok) y += Theme.Text(g, "Slot " + row.Want.Slot + " wants " + row.Want.Name + ": " + row.Problem, Theme.Mono, Theme.Bad, Pad, y, w) + 2;
+                if (gate.AutoIn >= 0) y += Theme.Text(g, "Resuming by itself in " + gate.AutoIn + " s.", Theme.Mono, Theme.Ok, Pad, y, w) + 2;
+                if (!HelperBuild.CanControl && view != null && view.State == "PAUSE")
+                    y += Theme.Text(g, "Resume on the printer or in Bambu Handy once every slot shows OK.", Theme.Mono, Theme.Dim, Pad, y, w) + 2;
+            }
+
+            // What to swap: now, or at the next pause.
+            foreach (KeyValuePair<string, bool> line in SwapLines())
+            {
+                if (line.Value) y += 6;
+                y += Theme.Text(g, line.Key, line.Value ? Theme.MonoBold : Theme.Mono, line.Value ? Theme.Fg : Theme.Dim, Pad, y, w) + 2;
+            }
+
+            if (Resume.Visible)
+            {
+                y += 10;
+                Resume.Location = new Point(Pad, y);
+                y += Resume.Height;
+            }
+            return y + 16;
+        }
+
+        /** Lines about swapping, each marked true when it is a heading. */
+        List<KeyValuePair<string, bool>> SwapLines()
+        {
+            List<KeyValuePair<string, bool>> lines = new List<KeyValuePair<string, bool>>();
+            if (view == null || !view.Connected) return lines;
+            bool active = view.State == "RUNNING" || view.State == "PAUSE" || view.State == "PREPARE";
+            if (!active) return lines;
+            if (view.Sheet == null)
+            {
+                lines.Add(new KeyValuePair<string, bool>(view.SheetError.Length > 0
+                    ? "No swap sheet: " + view.SheetError
+                    : "Reading this print's swap sheet from the printer…", false));
+                return lines;
+            }
+            if (view.State == "PAUSE")
+            {
+                SwapPause now = view.Sheet.PauseAt(view.Layer);
+                if (now != null)
+                {
+                    lines.Add(new KeyValuePair<string, bool>("Swap now, pause " + now.Number + " at layer " + now.Layer + ":", true));
+                    foreach (string line in now.Lines) lines.Add(new KeyValuePair<string, bool>(SpoolNames.Plain(line), false));
+                    return lines;
+                }
+            }
+            if (view.State == "PREPARE" || view.Layer <= 1)
+            {
+                lines.Add(new KeyValuePair<string, bool>("Load before printing:", true));
+                foreach (string line in view.Sheet.Load) lines.Add(new KeyValuePair<string, bool>(SpoolNames.Plain(line), false));
+            }
+            SwapPause next = view.Sheet.NextPause(Math.Max(0, view.Layer));
+            if (next == null)
+            {
+                lines.Add(new KeyValuePair<string, bool>("No more pauses in this print.", true));
+                return lines;
+            }
+            string when = "";
+            if (view.State == "RUNNING" && view.RemainingMin >= 0 && view.TotalLayers > view.Layer && view.Layer >= 0)
+                when = ", in about " + Duration((int)Math.Round((double)view.RemainingMin * (next.Layer - view.Layer) / (view.TotalLayers - view.Layer)));
+            lines.Add(new KeyValuePair<string, bool>("Next pause " + next.Number + ": layer " + next.Layer + when, true));
+            foreach (string line in next.Lines) lines.Add(new KeyValuePair<string, bool>(SpoolNames.Plain(line), false));
+            return lines;
+        }
+    }
+
+    // ---- HueJob ---------------------------------------------------------------------
+
+    class HueJobLink
+    {
+        readonly Func<List<Dictionary<string, object>>> states;
+        readonly Func<Settings> settings;
+        readonly Action<string, string> onCommand;
+        string lastSent = "";
+        DateTime lastPost = DateTime.MinValue;
+        public string Status = "Not sent yet";
+        public bool Unlinked;
+
+        public HueJobLink(Func<Settings> settings, Func<List<Dictionary<string, object>>> states, Action<string, string> onCommand)
+        {
+            this.settings = settings;
+            this.states = states;
+            this.onCommand = onCommand;
+        }
+
+        public void Start()
+        {
+            Thread thread = new Thread(delegate ()
+            {
+                while (true)
+                {
+                    Thread.Sleep(1000);
+                    try { Tick(); } catch { }
+                }
+            });
+            thread.IsBackground = true;
+            thread.Start();
+        }
+
+        void Tick()
+        {
+            Settings current = settings();
+            if (current.LocalOnly)
+            {
+                Status = "Only on this PC: nothing is sent to HueJob.";
+                return;
+            }
+            if (string.IsNullOrEmpty(current.Url) || string.IsNullOrEmpty(current.Key))
+            {
+                Status = "Not linked to HueJob yet";
+                return;
+            }
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["printers"] = states();
+            string payload = new JavaScriptSerializer().Serialize(body);
+            double since = (DateTime.UtcNow - lastPost).TotalSeconds;
+            // What changed within a few seconds, and a sign of life every half minute; every few
+            // seconds while a print is getting ready or paused, so a resume asked for on the site
+            // comes back quickly.
+            bool waiting = payload.Contains("\"PAUSE\"") || payload.Contains("\"PREPARE\"");
+            if ((payload == lastSent && since < (waiting ? 3 : 30)) || since < 3) return;
+            lastPost = DateTime.UtcNow;
+            try
+            {
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(current.Url.TrimEnd('/') + "/api/huejob/printer/relay");
+                request.Method = "POST";
+                request.ContentType = "application/json";
+                request.Headers["Authorization"] = "Bearer " + current.Key;
+                request.Timeout = 15000;
+                request.UserAgent = "HueJobPrinterHelper/1.0";
+                byte[] bytes = Encoding.UTF8.GetBytes(payload);
+                request.ContentLength = bytes.Length;
+                using (Stream stream = request.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
+                string answer;
+                using (WebResponse response = request.GetResponse())
+                using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                    answer = reader.ReadToEnd();
+                // Anything the site asked for, such as resuming after the spools were checked.
+                try
+                {
+                    Dictionary<string, object> reply = new JavaScriptSerializer().DeserializeObject(answer) as Dictionary<string, object>;
+                    object listed;
+                    object[] asked = reply != null && reply.TryGetValue("commands", out listed) ? listed as object[] : null;
+                    if (asked != null)
+                    {
+                        foreach (object item in asked)
+                        {
+                            Dictionary<string, object> command = item as Dictionary<string, object>;
+                            object printer, name;
+                            if (command != null && command.TryGetValue("printer", out printer) && command.TryGetValue("command", out name))
+                                onCommand(Convert.ToString(printer), Convert.ToString(name));
+                        }
+                    }
+                }
+                catch
+                {
+                    // An answer without commands.
+                }
+                lastSent = payload;
+                Unlinked = false;
+                Status = "Sent to HueJob at " + DateTime.Now.ToString("HH:mm:ss");
+            }
+            catch (WebException e)
+            {
+                HttpWebResponse response = e.Response as HttpWebResponse;
+                int code = response != null ? (int)response.StatusCode : 0;
+                if (code == 401)
+                {
+                    Unlinked = true;
+                    Status = "HueJob no longer knows this helper. Link it again.";
+                }
+                else if (code != 429)
+                {
+                    Status = "Could not reach HueJob: " + e.Message;
+                }
+            }
+        }
+    }
+
+    // ---- Windows --------------------------------------------------------------------
+
+    class PrinterDialog : Form
+    {
+        readonly TextBox name = new TextBox();
+        readonly TextBox ip = new TextBox();
+        readonly TextBox serial = new TextBox();
+        readonly TextBox code = new TextBox();
+        public PrinterSettings Result;
+        readonly PrinterSettings editing;
+
+        public PrinterDialog(PrinterSettings existing)
+        {
+            editing = existing;
+            Text = existing == null ? "Add a printer" : "Edit printer";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(420, 300);
+
+            Label where = new Label();
+            where.Text = "On the printer's screen: Settings > Network (WLAN) shows the IP address and the LAN access code; Settings > Device shows the serial number.";
+            where.SetBounds(12, 10, 396, 46);
+            Controls.Add(where);
+            AddField("Name (any name you like)", name, 60);
+            AddField("IP address", ip, 112);
+            AddField("Serial number", serial, 164);
+            AddField(existing == null ? "LAN access code" : "LAN access code (leave empty to keep it)", code, 216);
+            code.UseSystemPasswordChar = true;
+            if (existing != null)
+            {
+                name.Text = existing.Name;
+                ip.Text = existing.Ip;
+                serial.Text = existing.Serial;
+            }
+            else name.Text = "My printer";
+
+            Button ok = new Button();
+            ok.Text = "Save";
+            ok.SetBounds(232, 262, 84, 28);
+            ok.Click += delegate { Accept(); };
+            Button cancel = new Button();
+            cancel.Text = "Cancel";
+            cancel.DialogResult = DialogResult.Cancel;
+            cancel.SetBounds(324, 262, 84, 28);
+            Controls.Add(ok);
+            Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
+            ok.Tag = "primary";
+            where.Tag = "dim";
+            Theme.Apply(this);
+        }
+
+        void AddField(string label, TextBox box, int top)
+        {
+            Label caption = new Label();
+            caption.Text = label;
+            caption.SetBounds(12, top, 396, 18);
+            box.SetBounds(12, top + 20, 396, 24);
+            Controls.Add(caption);
+            Controls.Add(box);
+        }
+
+        void Accept()
+        {
+            string s = serial.Text.Trim().ToUpperInvariant();
+            string address = ip.Text.Trim();
+            string access = code.Text.Trim();
+            if (access.Length == 0 && editing != null && editing.Serial == s) access = editing.AccessCode;
+            if (address.Length == 0 || s.Length == 0 || access.Length == 0)
+            {
+                MessageBox.Show(this, "The IP address, serial number and access code are all needed.", Text);
+                return;
+            }
+            foreach (char c in s)
+            {
+                if (!char.IsLetterOrDigit(c))
+                {
+                    MessageBox.Show(this, "The serial number has letters and numbers only.", Text);
+                    return;
+                }
+            }
+            Result = new PrinterSettings();
+            Result.Id = s;
+            Result.Name = name.Text.Trim().Length > 0 ? name.Text.Trim() : s;
+            Result.Ip = address;
+            Result.Serial = s;
+            Result.AccessCode = access;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+
+    class LinkDialog : Form
+    {
+        readonly TextBox code = new TextBox();
+        public string Url;
+        public string Key;
+
+        public LinkDialog()
+        {
+            Text = "Link to HueJob";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(440, 160);
+            Label help = new Label();
+            help.Text = "In HueJob, open Printer and press \"Link a helper\". Copy the setup code it shows and paste it here.";
+            help.SetBounds(12, 10, 416, 36);
+            Controls.Add(help);
+            code.SetBounds(12, 56, 416, 24);
+            Controls.Add(code);
+            Button ok = new Button();
+            ok.Text = "Link";
+            ok.SetBounds(252, 116, 84, 28);
+            ok.Click += delegate { Accept(); };
+            Button cancel = new Button();
+            cancel.Text = "Cancel";
+            cancel.DialogResult = DialogResult.Cancel;
+            cancel.SetBounds(344, 116, 84, 28);
+            Controls.Add(ok);
+            Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
+            ok.Tag = "primary";
+            Theme.Apply(this);
+        }
+
+        void Accept()
+        {
+            try
+            {
+                string text = Encoding.UTF8.GetString(Convert.FromBase64String(code.Text.Trim()));
+                Dictionary<string, object> setup = new JavaScriptSerializer().DeserializeObject(text) as Dictionary<string, object>;
+                object url, key;
+                if (setup == null || !setup.TryGetValue("url", out url) || !setup.TryGetValue("key", out key))
+                    throw new Exception();
+                Url = Convert.ToString(url).TrimEnd('/');
+                Key = Convert.ToString(key);
+                if (!Url.StartsWith("http") || Key.Length < 20) throw new Exception();
+                DialogResult = DialogResult.OK;
+                Close();
+            }
+            catch
+            {
+                MessageBox.Show(this, "That is not a HueJob setup code. Copy it again from the Printer panel.", Text);
+            }
+        }
+    }
+
+    class MainForm : Form
+    {
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunName = "HueJobPrinterHelper";
+        static readonly int[] RepeatChoices = { 0, 15, 30, 60, 120 };
+
+        Settings settings = Settings.Load();
+        readonly object linksGate = new object();
+        List<PrinterLink> links = new List<PrinterLink>();
+        readonly HueJobLink hueJob;
+        readonly NotifyIcon tray = new NotifyIcon();
+        bool quitting;
+        bool toldAboutTray;
+
+        // The window's parts.
+        readonly Label linked = new Label();
+        readonly Label footer = new Label();
+        readonly FlowLayoutPanel cards = new FlowLayoutPanel();
+        readonly Label empty = new Label();
+        readonly Panel side = new Panel();
+        readonly ToggleSwitch alarmsOn = new ToggleSwitch();
+        readonly ComboBox alarmSound = new ComboBox();
+        readonly ComboBox finishSound = new ComboBox();
+        readonly Slider volume = new Slider();
+        readonly Label volumeText = new Label();
+        readonly ComboBox repeat = new ComboBox();
+        readonly ToggleSwitch checkAms = new ToggleSwitch();
+        readonly ToggleSwitch pauseAtStart = new ToggleSwitch();
+        readonly ToggleSwitch autoConfirm = new ToggleSwitch();
+        readonly ToggleSwitch localOnly = new ToggleSwitch();
+        readonly ToggleSwitch startWithWindows = new ToggleSwitch();
+        bool loadingChoices;
+
+        // The alarm and the AMS check.
+        readonly LocalAlarm alarm = new LocalAlarm();
+        readonly AmsGate amsGate = new AmsGate();
+        readonly CheckForm alarmForm = new CheckForm();
+        Dictionary<string, GateState> gates = new Dictionary<string, GateState>();
+        volatile Dictionary<string, Dictionary<string, object>> gateSnapshots = new Dictionary<string, Dictionary<string, object>>();
+        readonly System.Collections.Concurrent.ConcurrentQueue<KeyValuePair<string, string>> commands =
+            new System.Collections.Concurrent.ConcurrentQueue<KeyValuePair<string, string>>();
+        DateTime alarmPlayed = DateTime.MinValue;
+
+        class SoundItem
+        {
+            public string Id;
+            public string Label;
+            public override string ToString() { return Label; }
+        }
+
+        public MainForm(bool startHidden)
+        {
+            Text = "HueJob printer helper";
+            ClientSize = new Size(1000, 700);
+            MinimumSize = new Size(820, 560);
+            StartPosition = FormStartPosition.CenterScreen;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            // The printers, as cards. Docked last, so it fills what is left.
+            cards.Dock = DockStyle.Fill;
+            cards.FlowDirection = FlowDirection.TopDown;
+            cards.WrapContents = false;
+            cards.AutoScroll = true;
+            cards.Padding = new Padding(20, 20, 20, 8);
+            cards.BackColor = Theme.Bg;
+            cards.Resize += delegate { SizeCards(); };
+            empty.Text = "No printers yet. Press \"+ Add printer\" and give it the IP address, serial number and LAN access code from the printer's screen.";
+            empty.AutoSize = false;
+            empty.Tag = "dim";
+            empty.Size = new Size(520, 60);
+            Controls.Add(cards);
+
+            BuildSide();
+            Controls.Add(side);
+            Controls.Add(BuildHeader());
+
+            footer.Dock = DockStyle.Bottom;
+            footer.Height = 28;
+            footer.Padding = new Padding(20, 0, 20, 0);
+            footer.TextAlign = ContentAlignment.MiddleLeft;
+            footer.BackColor = Theme.Panel;
+            footer.Tag = "dim";
+            footer.Font = Theme.Small;
+            Controls.Add(footer);
+
+            Theme.Apply(this);
+            footer.ForeColor = Theme.Dim;
+
+            tray.Icon = Icon;
+            tray.Text = "HueJob printer helper";
+            tray.Visible = true;
+            ContextMenu menu = new ContextMenu();
+            menu.MenuItems.Add("Open", delegate { ShowWindow(); });
+            menu.MenuItems.Add("Quit", delegate { Quit(); });
+            tray.ContextMenu = menu;
+            tray.DoubleClick += delegate { ShowWindow(); };
+
+            alarmForm.ResumeClicked += delegate { Confirm(alarmForm.PrinterId); };
+            alarmForm.StopClicked += delegate
+            {
+                alarm.Acknowledge();
+                alarmForm.Hide();
+            };
+
+            hueJob = new HueJobLink(delegate { return settings; }, Snapshots,
+                delegate (string printer, string command) { commands.Enqueue(new KeyValuePair<string, string>(printer, command)); });
+            hueJob.Start();
+            StartLinks();
+            RebuildCards();
+
+            System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+            timer.Interval = 1000;
+            timer.Tick += delegate { Tick(); };
+            timer.Start();
+
+            if (startHidden)
+            {
+                WindowState = FormWindowState.Minimized;
+                ShowInTaskbar = false;
+                Load += delegate { Hide(); };
+            }
+        }
+
+        // ---- building the window
+
+        Control BuildHeader()
+        {
+            Panel header = new Panel();
+            header.Dock = DockStyle.Top;
+            header.Height = 72;
+            header.BackColor = Theme.Panel;
+            header.Paint += delegate (object sender, PaintEventArgs e)
+            {
+                using (Pen line = new Pen(Theme.Line)) e.Graphics.DrawLine(line, 0, header.Height - 1, header.Width, header.Height - 1);
+                using (SolidBrush accent = new SolidBrush(Theme.Accent)) e.Graphics.FillRectangle(accent, 0, 0, header.Width, 2);
+            };
+            PictureBox logo = new PictureBox();
+            logo.SetBounds(20, 18, 36, 36);
+            logo.SizeMode = PictureBoxSizeMode.Zoom;
+            try { logo.Image = new Icon(Icon, 48, 48).ToBitmap(); } catch { }
+            header.Controls.Add(logo);
+            Label title = new Label();
+            title.Text = "HUEJOB PRINTER HELPER";
+            title.Font = Theme.Title;
+            title.AutoSize = true;
+            title.Location = new Point(66, 14);
+            header.Controls.Add(title);
+            linked.AutoSize = false;
+            linked.SetBounds(68, 40, 560, 20);
+            linked.Tag = "keep";
+            linked.Font = Theme.Small;
+            header.Controls.Add(linked);
+
+            Button add = Theme.MakeButton("+ Add printer", true);
+            add.Size = new Size(150, 34);
+            add.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            add.Click += delegate { AddPrinter(); };
+            Button link = Theme.MakeButton("Link to HueJob…", false);
+            link.Size = new Size(160, 34);
+            link.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            link.Click += delegate { Link(); };
+            header.Controls.Add(add);
+            header.Controls.Add(link);
+            header.Resize += delegate
+            {
+                add.Location = new Point(header.Width - 20 - add.Width, 19);
+                link.Location = new Point(add.Left - 10 - link.Width, 19);
+                linked.Width = Math.Max(200, link.Left - 80);
+            };
+            return header;
+        }
+
+        void BuildSide()
+        {
+            side.Dock = DockStyle.Right;
+            side.Width = 340;
+            side.BackColor = Theme.Panel;
+            side.AutoScroll = true;
+            side.Paint += delegate (object sender, PaintEventArgs e)
+            {
+                using (Pen line = new Pen(Theme.Line)) e.Graphics.DrawLine(line, 0, 0, 0, side.Height);
+            };
+            const int x = 20;
+            const int w = 290;
+            int y = 18;
+
+            y = Section("ALARM ON THIS PC", y);
+            alarmsOn.Text = "Sound the alarm here for swaps, problems and finished prints";
+            y = Toggle(alarmsOn, settings.AlarmsOn, x, y, w, delegate { settings.AlarmsOn = alarmsOn.Checked; Save(); });
+            y = SoundRow("Sound for a swap", alarmSound, false, x, y + 4, w);
+            y = SoundRow("When a print finishes", finishSound, true, x, y + 4, w);
+
+            Label volumeLabel = SideLabel("Volume", x, y + 6, 80);
+            volumeText.Text = settings.Volume.ToString();
+            volumeText.SetBounds(x + w - 40, y + 6, 40, 18);
+            volumeText.TextAlign = ContentAlignment.TopRight;
+            side.Controls.Add(volumeText);
+            volume.SetBounds(x, y + 26, w, 24);
+            volume.Value = settings.Volume;
+            volume.ValueChanged += delegate
+            {
+                settings.Volume = volume.Value;
+                volumeText.Text = volume.Value.ToString();
+                Save();
+            };
+            side.Controls.Add(volume);
+            y += 58;
+
+            SideLabel("Repeat until stopped", x, y, w);
+            repeat.DropDownStyle = ComboBoxStyle.DropDownList;
+            foreach (int seconds in RepeatChoices) repeat.Items.Add(seconds == 0 ? "Once" : "Every " + seconds + " s");
+            repeat.SelectedIndex = Math.Max(0, Array.IndexOf(RepeatChoices, settings.RepeatSeconds));
+            repeat.SetBounds(x, y + 20, w, 24);
+            repeat.SelectedIndexChanged += delegate
+            {
+                settings.RepeatSeconds = RepeatChoices[Math.Max(0, repeat.SelectedIndex)];
+                Save();
+            };
+            side.Controls.Add(repeat);
+            y += 54;
+
+            Button folder = Theme.MakeButton("Sounds folder…", false);
+            folder.SetBounds(x, y, (w - 8) / 2, 30);
+            folder.Click += delegate
+            {
+                try
+                {
+                    Directory.CreateDirectory(Sounds.LocalFolder);
+                    System.Diagnostics.Process.Start("explorer.exe", "\"" + Sounds.LocalFolder + "\"");
+                }
+                catch (Exception e) { MessageBox.Show(this, "Could not open it: " + e.Message, Text); }
+            };
+            new ToolTip().SetToolTip(folder, "MP3 or WAV files put here can be picked as sounds on this PC. Press Rescan after adding some.");
+            side.Controls.Add(folder);
+            Button rescan = Theme.MakeButton("Rescan", false);
+            rescan.SetBounds(x + (w + 8) / 2, y, (w - 8) / 2, 30);
+            rescan.Click += delegate
+            {
+                Sounds.Refresh();
+                FillSounds(alarmSound, false);
+                FillSounds(finishSound, true);
+            };
+            side.Controls.Add(rescan);
+            y += 48;
+
+            y = Section("AMS CHECK", y);
+            checkAms.Text = "Check the AMS against the print's swap sheet, before printing and at every pause";
+            y = Toggle(checkAms, settings.CheckAms, x, y, w, delegate { settings.CheckAms = checkAms.Checked; Save(); });
+            if (HelperBuild.CanControl)
+            {
+                pauseAtStart.Text = "Pause before the first layer until the spools are confirmed";
+                y = Toggle(pauseAtStart, settings.PauseAtStart, x, y + 6, w, delegate { settings.PauseAtStart = pauseAtStart.Checked; Save(); });
+                autoConfirm.Text = "Resume by itself (after " + AmsGate.AutoSeconds + " s) when every slot matches";
+                y = Toggle(autoConfirm, settings.AutoConfirm, x, y + 6, w, delegate { settings.AutoConfirm = autoConfirm.Checked; Save(); });
+            }
+            else
+            {
+                Label listen = SideLabel("This helper only listens: it never pauses or resumes the printer. Resume on the printer or in Bambu Handy.", x, y + 6, w);
+                listen.Font = Theme.Small;
+                listen.Height = Theme.Text(null, listen.Text, listen.Font, Color.Empty, 0, 0, w) + 4;
+                y = listen.Bottom;
+            }
+            Label how = SideLabel("Bambu spools are read from their tags. Other spools match by the colour set for the slot on the printer.", x, y + 6, w);
+            how.Font = Theme.Small;
+            how.Height = Theme.Text(null, how.Text, how.Font, Color.Empty, 0, 0, w) + 4;
+            y = how.Bottom + 12;
+
+            y = Section("THIS PC", y);
+            localOnly.Text = "Only on this PC: send HueJob nothing";
+            y = Toggle(localOnly, settings.LocalOnly, x, y, w, delegate
+            {
+                settings.LocalOnly = localOnly.Checked;
+                Save();
+            });
+            startWithWindows.Text = "Start with Windows, in the tray";
+            y = Toggle(startWithWindows, settings.StartWithWindows, x, y + 6, w, delegate { SetStartWithWindows(startWithWindows.Checked); });
+            Label spacer = new Label();
+            spacer.SetBounds(x, y + 10, 10, 10);
+            side.Controls.Add(spacer);
+        }
+
+        int Section(string text, int y)
+        {
+            Label label = new Label();
+            label.Text = text;
+            label.Font = Theme.SmallBold;
+            label.Tag = "keep";
+            label.ForeColor = Theme.Accent;
+            label.SetBounds(20, y, 290, 18);
+            side.Controls.Add(label);
+            return y + 26;
+        }
+
+        Label SideLabel(string text, int x, int y, int w)
+        {
+            Label label = new Label();
+            label.Text = text;
+            label.Tag = "dim";
+            label.SetBounds(x, y, w, 18);
+            side.Controls.Add(label);
+            return label;
+        }
+
+        int Toggle(ToggleSwitch toggle, bool on, int x, int y, int w, EventHandler changed)
+        {
+            toggle.Checked = on;
+            toggle.SetBounds(x, y, w, 22);
+            toggle.Font = Theme.Mono;
+            toggle.Fit();
+            toggle.CheckedChanged += changed;
+            side.Controls.Add(toggle);
+            return toggle.Bottom + 4;
+        }
+
+        int SoundRow(string label, ComboBox box, bool finish, int x, int y, int w)
+        {
+            SideLabel(label, x, y, w);
+            box.DropDownStyle = ComboBoxStyle.DropDownList;
+            box.SetBounds(x, y + 20, w - 78, 24);
+            Theme.Combo(box);
+            side.Controls.Add(box);
+            FillSounds(box, finish);
+            box.SelectedIndexChanged += delegate { PickSound(box, finish); };
+            Button test = Theme.MakeButton("Test", false);
+            test.SetBounds(x + w - 70, y + 19, 70, 26);
+            test.Click += delegate
+            {
+                if (finish) Sounds.Play(settings.FinishSound, settings.FinishFile, settings.Volume);
+                else Sounds.Play(settings.AlarmSound, settings.AlarmFile, settings.Volume);
+            };
+            side.Controls.Add(test);
+            return y + 52;
+        }
+
+        // ---- sounds
+
+        void FillSounds(ComboBox box, bool finish)
+        {
+            loadingChoices = true;
+            box.Items.Clear();
+            string current = finish ? settings.FinishSound : settings.AlarmSound;
+            string file = finish ? settings.FinishFile : settings.AlarmFile;
+            foreach (KeyValuePair<string, string> choice in Sounds.Choices)
+            {
+                SoundItem item = new SoundItem();
+                item.Id = choice.Key;
+                item.Label = choice.Value;
+                box.Items.Add(item);
+                if (item.Id == current) box.SelectedItem = item;
+            }
+            SoundItem own = new SoundItem();
+            own.Id = Sounds.FileSound;
+            own.Label = file.Length > 0 ? "A sound file: " + Path.GetFileName(file) : "A sound file…";
+            box.Items.Add(own);
+            if (current == Sounds.FileSound) box.SelectedItem = own;
+            if (box.SelectedIndex < 0 && box.Items.Count > 0)
+            {
+                box.SelectedIndex = 0;
+                SoundItem first = (SoundItem)box.Items[0];
+                if (finish) settings.FinishSound = first.Id;
+                else settings.AlarmSound = first.Id;
+            }
+            loadingChoices = false;
+        }
+
+        void PickSound(ComboBox box, bool finish)
+        {
+            if (loadingChoices) return;
+            SoundItem item = box.SelectedItem as SoundItem;
+            if (item == null) return;
+            if (item.Id == Sounds.FileSound)
+            {
+                using (OpenFileDialog dialog = new OpenFileDialog())
+                {
+                    dialog.Title = "Choose a sound";
+                    dialog.Filter = "Sounds (*.mp3;*.wav;*.wma;*.m4a)|*.mp3;*.wav;*.wma;*.m4a|All files (*.*)|*.*";
+                    if (dialog.ShowDialog(this) == DialogResult.OK)
+                    {
+                        if (finish) settings.FinishFile = dialog.FileName;
+                        else settings.AlarmFile = dialog.FileName;
+                    }
+                    else if ((finish ? settings.FinishFile : settings.AlarmFile).Length == 0)
+                    {
+                        FillSounds(box, finish);
+                        return;
+                    }
+                }
+            }
+            if (finish) settings.FinishSound = item.Id;
+            else settings.AlarmSound = item.Id;
+            Save();
+            FillSounds(box, finish);
+        }
+
+        // ---- printers
+
+        List<Dictionary<string, object>> Snapshots()
+        {
+            List<Dictionary<string, object>> states = new List<Dictionary<string, object>>();
+            Dictionary<string, Dictionary<string, object>> gate = gateSnapshots;
+            lock (linksGate)
+            {
+                foreach (PrinterLink l in links)
+                {
+                    Dictionary<string, object> state = l.Snapshot();
+                    Dictionary<string, object> held;
+                    if (gate.TryGetValue(l.Settings.Id, out held) && held != null) state["gate"] = held;
+                    states.Add(state);
+                }
+            }
+            return states;
+        }
+
+        void StartLinks()
+        {
+            lock (linksGate)
+            {
+                foreach (PrinterLink l in links) l.Stop();
+                links = new List<PrinterLink>();
+                foreach (PrinterSettings p in settings.Printers)
+                {
+                    PrinterLink l = new PrinterLink(p);
+                    links.Add(l);
+                    l.Start();
+                }
+            }
+        }
+
+        PrinterLink LinkFor(string id)
+        {
+            lock (linksGate)
+            {
+                foreach (PrinterLink l in links) if (l.Settings.Id == id) return l;
+            }
+            return null;
+        }
+
+        void RebuildCards()
+        {
+            cards.SuspendLayout();
+            List<Control> before = new List<Control>();
+            foreach (Control control in cards.Controls) before.Add(control);
+            cards.Controls.Clear();
+            foreach (Control control in before) if (control != empty) control.Dispose();
+            if (settings.Printers.Count == 0) cards.Controls.Add(empty);
+            foreach (PrinterSettings p in settings.Printers)
+            {
+                PrinterCard card = new PrinterCard(p);
+                PrinterSettings chosen = p;
+                card.Edit.Click += delegate { EditPrinter(chosen); };
+                card.Remove.Click += delegate { RemovePrinter(chosen); };
+                card.Resume.Click += delegate { Confirm(chosen.Id); };
+                cards.Controls.Add(card);
+            }
+            cards.ResumeLayout();
+            SizeCards();
+            Tick();
+        }
+
+        void SizeCards()
+        {
+            int width = cards.ClientSize.Width - cards.Padding.Horizontal - (cards.VerticalScroll.Visible ? 0 : 2);
+            foreach (Control control in cards.Controls) if (control is PrinterCard) control.Width = Math.Max(300, width);
+            empty.Width = Math.Max(300, width);
+        }
+
+        /** Someone confirmed a printer's spools: resume it, or let it start. */
+        void Confirm(string printerId)
+        {
+            PrinterLink link = LinkFor(printerId);
+            if (link == null) return;
+            amsGate.Confirm(link.View(), link.Send);
+            if (alarm.Current != null && alarm.Current.PrinterId == printerId)
+            {
+                alarm.Acknowledge();
+                alarmForm.Hide();
+            }
+            Tick();
+        }
+
+        void Tick()
+        {
+            // Resumes asked for on HueJob's Printer panel.
+            KeyValuePair<string, string> command;
+            while (commands.TryDequeue(out command))
+                if (command.Value == "resume") Confirm(command.Key);
+
+            List<PrinterView> views = new List<PrinterView>();
+            Dictionary<string, PrinterLink> byId = new Dictionary<string, PrinterLink>();
+            lock (linksGate)
+            {
+                foreach (PrinterLink l in links)
+                {
+                    views.Add(l.View());
+                    byId[l.Settings.Id] = l;
+                }
+            }
+            Dictionary<string, GateState> nextGates = new Dictionary<string, GateState>();
+            Dictionary<string, Dictionary<string, object>> snapshots = new Dictionary<string, Dictionary<string, object>>();
+            foreach (PrinterView v in views)
+            {
+                PrinterLink l = byId[v.Id];
+                GateState gate = amsGate.Update(v, settings, l.Send);
+                nextGates[v.Id] = gate;
+                snapshots[v.Id] = AmsGate.Snapshot(gate);
+            }
+            gates = nextGates;
+            gateSnapshots = snapshots;
+
+            foreach (Control control in cards.Controls)
+            {
+                PrinterCard card = control as PrinterCard;
+                if (card == null) continue;
+                PrinterView v = views.Find(delegate (PrinterView x) { return x.Id == card.Printer.Id; });
+                PrinterLink l;
+                byId.TryGetValue(card.Printer.Id, out l);
+                GateState gate;
+                gates.TryGetValue(card.Printer.Id, out gate);
+                card.Show(v, l != null ? l.StatusLine() : "", gate);
+            }
+
+            UpdateAlarm(views);
+
+            linked.Text = settings.LocalOnly
+                ? "Only on this PC: watching your printers here and sending HueJob nothing."
+                : string.IsNullOrEmpty(settings.Url)
+                    ? "Not linked to HueJob yet. Press \"Link to HueJob\" and paste the setup code from its Printer panel."
+                    : "Linked to " + settings.Url + ". Your printers show in HueJob's Printer panel.";
+            linked.ForeColor = settings.LocalOnly || !string.IsNullOrEmpty(settings.Url) ? Theme.Dim : Theme.Warn;
+            footer.Text = hueJob.Status;
+        }
+
+        void UpdateAlarm(List<PrinterView> views)
+        {
+            bool changed = alarm.Update(views, gates);
+            Alert current = alarm.Current;
+            if (current == null || !settings.AlarmsOn)
+            {
+                if (alarmForm.Visible) alarmForm.Hide();
+                return;
+            }
+            alarmForm.ShowAlert(current, changed);
+            bool finish = current.Kind == "finish";
+            if (changed) tray.ShowBalloonTip(8000, current.Heading, current.Text.Length > 0 ? current.Text : " ", finish ? ToolTipIcon.Info : ToolTipIcon.Warning);
+            bool again = settings.RepeatSeconds > 0 && (DateTime.UtcNow - alarmPlayed).TotalSeconds >= settings.RepeatSeconds;
+            if (changed || again)
+            {
+                alarmPlayed = DateTime.UtcNow;
+                if (finish) Sounds.Play(settings.FinishSound, settings.FinishFile, settings.Volume);
+                else Sounds.Play(settings.AlarmSound, settings.AlarmFile, settings.Volume);
+            }
+        }
+
+        void Save()
+        {
+            try
+            {
+                settings.Save();
+            }
+            catch (Exception e)
+            {
+                MessageBox.Show(this, "Could not save the settings: " + e.Message, Text);
+            }
+        }
+
+        void Link()
+        {
+            using (LinkDialog dialog = new LinkDialog())
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                settings.Url = dialog.Url;
+                settings.Key = dialog.Key;
+                Save();
+                Tick();
+            }
+        }
+
+        void AddPrinter()
+        {
+            using (PrinterDialog dialog = new PrinterDialog(null))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                settings.Printers.RemoveAll(delegate (PrinterSettings p) { return p.Id == dialog.Result.Id; });
+                settings.Printers.Add(dialog.Result);
+                Save();
+                StartLinks();
+                RebuildCards();
+            }
+        }
+
+        void EditPrinter(PrinterSettings chosen)
+        {
+            using (PrinterDialog dialog = new PrinterDialog(chosen))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                int at = settings.Printers.IndexOf(chosen);
+                settings.Printers.RemoveAll(delegate (PrinterSettings p) { return p.Id == dialog.Result.Id && p != chosen; });
+                at = Math.Min(Math.Max(0, settings.Printers.IndexOf(chosen)), settings.Printers.Count);
+                settings.Printers.Remove(chosen);
+                settings.Printers.Insert(Math.Min(at, settings.Printers.Count), dialog.Result);
+                Save();
+                StartLinks();
+                RebuildCards();
+            }
+        }
+
+        void RemovePrinter(PrinterSettings chosen)
+        {
+            if (MessageBox.Show(this, "Stop watching " + chosen.Name + "?", Text, MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            settings.Printers.Remove(chosen);
+            Save();
+            StartLinks();
+            RebuildCards();
+        }
+
+        void SetStartWithWindows(bool on)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                {
+                    if (on) key.SetValue(RunName, "\"" + Application.ExecutablePath + "\" --tray");
+                    else if (key.GetValue(RunName) != null) key.DeleteValue(RunName);
+                }
+                settings.StartWithWindows = on;
+                Save();
+            }
+            catch (Exception e)
+            {
+                MessageBox.Show(this, "Could not change that: " + e.Message, Text);
+            }
+        }
+
+        void ShowWindow()
+        {
+            ShowInTaskbar = true;
+            Show();
+            WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        void Quit()
+        {
+            quitting = true;
+            tray.Visible = false;
+            lock (linksGate)
+            {
+                foreach (PrinterLink l in links) l.Stop();
+            }
+            Application.Exit();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // Closing the window keeps watching from the tray; Quit there stops it.
+            if (!quitting && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                if (!toldAboutTray)
+                {
+                    toldAboutTray = true;
+                    tray.ShowBalloonTip(4000, "Still watching your printers",
+                        "The helper keeps running in the tray. Right-click its icon and choose Quit to stop it.", ToolTipIcon.Info);
+                }
+                return;
+            }
+            tray.Visible = false;
+            base.OnFormClosing(e);
+        }
+    }
+
+    static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+            bool first;
+            string instance = "HueJobPrinterHelper.SingleInstance";
+            if (Array.IndexOf(args, "--settings") >= 0) instance += "." + string.Join(" ", args).GetHashCode().ToString("x");
+            using (Mutex single = new Mutex(true, instance, out first))
+            {
+                if (!first)
+                {
+                    MessageBox.Show("The HueJob printer helper is already running. Look for its icon in the tray.", "HueJob printer helper");
+                    return;
+                }
+                bool tray = Array.IndexOf(args, "--tray") >= 0;
+                // Settings can be kept somewhere else: --settings "path	o\helper.json".
+                int at = Array.IndexOf(args, "--settings");
+                if (at >= 0 && at + 1 < args.Length) Settings.FilePath = Path.GetFullPath(args[at + 1]);
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new MainForm(tray));
+            }
+        }
+    }
+}
