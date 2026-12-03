@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyFileVersion("1.6.0.0")]
 
 namespace HueJob
 {
@@ -65,6 +65,157 @@ namespace HueJob
 #else
         public static readonly bool CanControl = false;
 #endif
+    }
+
+    /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
+    static class HelperVersion
+    {
+        public const string Number = "1.6.0";
+    }
+
+    /**
+     * Finds newer helpers on the public GitHub releases and puts one in this copy's place. A running
+     * exe cannot be overwritten but can be renamed, so this copy steps aside as NAME.old.exe, the new
+     * one takes its name, and the new one deletes the old when it starts.
+     */
+    static class Updater
+    {
+        public const string Releases = "https://github.com/HusbandoMax/huejob-printer-helper/releases";
+        const string Api = "https://api.github.com/repos/HusbandoMax/huejob-printer-helper/releases?per_page=20";
+        const string Asset = "HueJobPrinterHelper.exe";
+
+        public class Release
+        {
+            public string Version = "", Notes = "", Url = "", Page = "";
+            public bool Test;
+        }
+
+        public static Version Parse(string text)
+        {
+            string t = (text ?? "").Trim().TrimStart('v', 'V');
+            int dash = t.IndexOf('-');
+            if (dash >= 0) t = t.Substring(0, dash);
+            Version v;
+            if (!System.Version.TryParse(t.Contains(".") ? t : t + ".0", out v)) return null;
+            return new Version(Math.Max(0, v.Major), Math.Max(0, v.Minor), Math.Max(0, v.Build));
+        }
+
+        /** The newest release above this one, test builds included when asked for; null when there is none. */
+        public static Release Newer(bool includeTests)
+        {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(Api);
+            request.UserAgent = "HueJobPrinterHelper/" + HelperVersion.Number;
+            request.Accept = "application/vnd.github+json";
+            request.Timeout = 20000;
+            string text;
+            using (WebResponse response = request.GetResponse())
+            using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                text = reader.ReadToEnd();
+            object[] all = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(text) as object[];
+            Version mine = Parse(HelperVersion.Number);
+            Release best = null;
+            Version bestVersion = mine;
+            if (all == null) return null;
+            foreach (object item in all)
+            {
+                Dictionary<string, object> r = item as Dictionary<string, object>;
+                if (r == null || true.Equals(Get(r, "draft"))) continue;
+                bool test = true.Equals(Get(r, "prerelease"));
+                if (test && !includeTests) continue;
+                Version v = Parse(Convert.ToString(Get(r, "tag_name")));
+                if (v == null || bestVersion != null && v <= bestVersion) continue;
+                string url = null;
+                object[] assets = Get(r, "assets") as object[];
+                if (assets != null)
+                    foreach (object a in assets)
+                    {
+                        Dictionary<string, object> asset = a as Dictionary<string, object>;
+                        if (asset != null && string.Equals(Convert.ToString(Get(asset, "name")), Asset, StringComparison.OrdinalIgnoreCase))
+                            url = Convert.ToString(Get(asset, "browser_download_url"));
+                    }
+                if (string.IsNullOrEmpty(url) || !url.StartsWith("https://github.com/HusbandoMax/huejob-printer-helper/", StringComparison.OrdinalIgnoreCase)) continue;
+                best = new Release();
+                best.Version = v.ToString(3);
+                best.Notes = Convert.ToString(Get(r, "body"));
+                best.Url = url;
+                best.Page = Convert.ToString(Get(r, "html_url"));
+                best.Test = test;
+                bestVersion = v;
+            }
+            return best;
+        }
+
+        static object Get(Dictionary<string, object> d, string key)
+        {
+            object value;
+            return d.TryGetValue(key, out value) ? value : null;
+        }
+
+        static string Exe { get { return Application.ExecutablePath; } }
+
+        static string Beside(string ending)
+        {
+            return Path.Combine(Path.GetDirectoryName(Exe), Path.GetFileNameWithoutExtension(Exe) + ending);
+        }
+
+        /** Downloads a release beside this copy, reporting progress from 0 to 1; returns its path. */
+        public static string Download(Release release, Action<double> progress)
+        {
+            string path = Beside(".new.exe");
+            if (File.Exists(path)) File.Delete(path);
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(release.Url);
+            request.UserAgent = "HueJobPrinterHelper/" + HelperVersion.Number;
+            request.Timeout = 30000;
+            using (WebResponse response = request.GetResponse())
+            using (Stream from = response.GetResponseStream())
+            using (FileStream to = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+            {
+                long total = response.ContentLength;
+                byte[] buffer = new byte[65536];
+                long done = 0;
+                int count;
+                while ((count = from.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    to.Write(buffer, 0, count);
+                    done += count;
+                    if (total > 0 && progress != null) progress((double)done / total);
+                }
+            }
+            // A Windows program starts "MZ"; anything else (an error page, a blocked file) is not used.
+            byte[] head = new byte[2];
+            using (FileStream check = File.OpenRead(path))
+            {
+                if (check.Length < 100000 || check.Read(head, 0, 2) < 2 || head[0] != 'M' || head[1] != 'Z')
+                    throw new IOException("The download is not the helper.");
+            }
+            return path;
+        }
+
+        /** Puts the downloaded copy in this one's place; this one keeps running until it closes. */
+        public static void Swap(string downloaded)
+        {
+            string old = Beside(".old.exe");
+            if (File.Exists(old)) File.Delete(old);
+            File.Move(Exe, old);
+            try
+            {
+                File.Move(downloaded, Exe);
+            }
+            catch
+            {
+                File.Move(old, Exe);
+                throw;
+            }
+        }
+
+        /** Deletes what an update left behind. */
+        public static void CleanUp()
+        {
+            foreach (string ending in new[] { ".old.exe", ".new.exe" })
+            {
+                try { string path = Beside(ending); if (File.Exists(path)) File.Delete(path); } catch { }
+            }
+        }
     }
 
     // ---- Settings -------------------------------------------------------------------
@@ -101,6 +252,8 @@ namespace HueJob
         public bool? PrintFlowCali { get; set; }
         public bool? PrintLayerInspect { get; set; }
         public string WatchFolder { get; set; }
+        public bool OfferTestBuilds { get; set; }
+        public string SkippedVersion { get; set; }
     }
 
     public class PrinterSettings
@@ -166,6 +319,10 @@ namespace HueJob
         public bool PrintLevelBed = true, PrintTimelapse, PrintFlowCali, PrintLayerInspect = true;
         /** A folder watched for sliced files to offer to print; empty when none. */
         public string WatchFolder = "";
+        /** Offer test builds (GitHub pre-releases) as updates, not only full releases. */
+        public bool OfferTestBuilds;
+        /** A version the user chose to skip; not offered again unless they check by hand. */
+        public string SkippedVersion = "";
 
         public static Settings Load()
         {
@@ -195,6 +352,8 @@ namespace HueJob
                 if (saved.PrintFlowCali.HasValue) settings.PrintFlowCali = saved.PrintFlowCali.Value;
                 if (saved.PrintLayerInspect.HasValue) settings.PrintLayerInspect = saved.PrintLayerInspect.Value;
                 settings.WatchFolder = saved.WatchFolder ?? "";
+                settings.OfferTestBuilds = saved.OfferTestBuilds;
+                settings.SkippedVersion = saved.SkippedVersion ?? "";
                 if (saved.Printers != null)
                 {
                     foreach (SavedPrinter p in saved.Printers)
@@ -240,6 +399,8 @@ namespace HueJob
             saved.PrintFlowCali = PrintFlowCali;
             saved.PrintLayerInspect = PrintLayerInspect;
             saved.WatchFolder = WatchFolder;
+            saved.OfferTestBuilds = OfferTestBuilds;
+            saved.SkippedVersion = SkippedVersion;
             saved.Printers = new List<SavedPrinter>();
             foreach (PrinterSettings p in Printers)
             {
@@ -4139,6 +4300,9 @@ namespace HueJob
         FileSystemWatcher folderWatch;
         readonly Dictionary<string, DateTime> noticed = new Dictionary<string, DateTime>();
         bool printPromptOpen;
+        readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
+        readonly ToggleSwitch offerTests = new ToggleSwitch();
+        bool updateBusy;
         readonly ToggleSwitch localOnly = new ToggleSwitch();
         readonly ToggleSwitch startWithWindows = new ToggleSwitch();
         bool loadingChoices;
@@ -4184,6 +4348,14 @@ namespace HueJob
 
             BuildSide();
             StartWatching();
+            // The first look for a newer helper comes shortly after starting, then every six hours.
+            updateTimer.Interval = 20 * 1000;
+            updateTimer.Tick += delegate
+            {
+                updateTimer.Interval = 6 * 60 * 60 * 1000;
+                CheckForUpdate(false);
+            };
+            updateTimer.Start();
             Controls.Add(side);
             Controls.Add(BuildHeader());
 
@@ -4444,7 +4616,18 @@ namespace HueJob
             };
             new ToolTip().SetToolTip(log, "Every pause and failure seen, with the printer's codes, for looking up what a pause was.");
             side.Controls.Add(log);
-            y = log.Bottom + 4;
+            y = log.Bottom + 12;
+
+            y = Section("UPDATES", y);
+            Label version = SideLabel("This is helper " + HelperVersion.Number + ".", x, y, w);
+            y = version.Bottom + 4;
+            offerTests.Text = "Offer test builds too";
+            y = Toggle(offerTests, settings.OfferTestBuilds, x, y, w, delegate { settings.OfferTestBuilds = offerTests.Checked; Save(); });
+            Button check = Theme.MakeButton("Check for updates", false);
+            check.SetBounds(x, y + 6, w, 30);
+            check.Click += delegate { CheckForUpdate(true); };
+            side.Controls.Add(check);
+            y = check.Bottom + 4;
             Label spacer = new Label();
             spacer.SetBounds(x, y + 10, 10, 10);
             side.Controls.Add(spacer);
@@ -4952,6 +5135,186 @@ namespace HueJob
             waiting.Start();
         }
 
+        /** Looks for a newer helper in the background; `asked` when the user pressed Check for updates. */
+        void CheckForUpdate(bool asked)
+        {
+            if (updateBusy) return;
+            updateBusy = true;
+            bool tests = settings.OfferTestBuilds;
+            Thread checking = new Thread(delegate ()
+            {
+                Updater.Release release = null;
+                string failure = null;
+                try { release = Updater.Newer(tests); }
+                catch (Exception error) { failure = error.Message; }
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        updateBusy = false;
+                        if (failure != null)
+                        {
+                            if (asked) MessageBox.Show(this, "Could not check for updates: " + failure, Text);
+                            return;
+                        }
+                        if (release == null)
+                        {
+                            if (asked) MessageBox.Show(this, "This is the newest helper (" + HelperVersion.Number + ").", Text);
+                            return;
+                        }
+                        if (!asked && release.Version == settings.SkippedVersion) return;
+                        OfferUpdate(release, asked);
+                    });
+                }
+                catch { updateBusy = false; }
+            });
+            checking.IsBackground = true;
+            checking.Start();
+        }
+
+        bool AnyPrinting()
+        {
+            lock (linksGate)
+            {
+                foreach (PrinterLink l in links)
+                {
+                    PrinterView v = l.View();
+                    if (v != null && v.Connected && (v.State == "PREPARE" || v.State == "RUNNING" || v.State == "PAUSE")) return true;
+                }
+            }
+            return false;
+        }
+
+        void OfferUpdate(Updater.Release release, bool asked)
+        {
+            // An update restarts the helper, which would drop a print's swap record: never offer it mid-print
+            // unless asked, and then say so.
+            if (!asked && AnyPrinting())
+            {
+                updateTimer.Interval = 10 * 60 * 1000;
+                return;
+            }
+            using (Form ask = new Form())
+            {
+                ask.Text = "Update the helper";
+                ask.FormBorderStyle = FormBorderStyle.FixedDialog;
+                ask.MaximizeBox = ask.MinimizeBox = false;
+                ask.StartPosition = FormStartPosition.CenterParent;
+                ask.BackColor = Theme.Bg;
+                ask.ForeColor = Theme.Fg;
+                ask.Font = Theme.Mono;
+                ask.ClientSize = new Size(520, 330);
+                Label head = new Label();
+                head.Text = "Helper " + release.Version + (release.Test ? " (test build)" : "") + " is out. You have " + HelperVersion.Number + ".";
+                head.Font = Theme.Heading;
+                head.ForeColor = Theme.Accent;
+                head.SetBounds(16, 14, 488, 24);
+                ask.Controls.Add(head);
+                TextBox notes = new TextBox();
+                notes.Multiline = true;
+                notes.ReadOnly = true;
+                notes.ScrollBars = ScrollBars.Vertical;
+                notes.BackColor = Theme.Raised;
+                notes.ForeColor = Theme.Fg;
+                notes.BorderStyle = BorderStyle.FixedSingle;
+                notes.Text = (release.Notes ?? "").Replace("\r\n", "\n").Replace("\n", "\r\n");
+                notes.SetBounds(16, 46, 488, 170);
+                ask.Controls.Add(notes);
+                Label how = new Label();
+                how.Text = (AnyPrinting() ? "A printer is printing: updating restarts the helper, which forgets swaps it has seen in this print. " : "") +
+                    "The new copy replaces this one and starts by itself; settings stay. It comes from " + Updater.Releases + ".";
+                how.ForeColor = Theme.Dim;
+                how.Font = Theme.Small;
+                how.SetBounds(16, 222, 488, 48);
+                ask.Controls.Add(how);
+                Button update = Theme.MakeButton("Update and restart", true);
+                Button later = Theme.MakeButton("Not now", false);
+                Button skip = Theme.MakeButton("Skip this version", false);
+                update.SetBounds(ask.ClientSize.Width - 16 - 170, ask.ClientSize.Height - 16 - 32, 170, 32);
+                later.SetBounds(update.Left - 8 - 100, update.Top, 100, 32);
+                skip.SetBounds(16, update.Top, 160, 32);
+                update.DialogResult = DialogResult.OK;
+                later.DialogResult = DialogResult.Cancel;
+                skip.DialogResult = DialogResult.Ignore;
+                ask.CancelButton = later;
+                ask.Controls.Add(update);
+                ask.Controls.Add(later);
+                ask.Controls.Add(skip);
+                DialogResult answer = ask.ShowDialog(this);
+                if (answer == DialogResult.Ignore)
+                {
+                    settings.SkippedVersion = release.Version;
+                    Save();
+                }
+                if (answer != DialogResult.OK) return;
+            }
+            ApplyUpdate(release);
+        }
+
+        void ApplyUpdate(Updater.Release release)
+        {
+            Form waiting = new Form();
+            waiting.Text = Text;
+            waiting.FormBorderStyle = FormBorderStyle.FixedDialog;
+            waiting.ControlBox = false;
+            waiting.StartPosition = FormStartPosition.CenterParent;
+            waiting.BackColor = Theme.Bg;
+            waiting.ClientSize = new Size(380, 70);
+            Label words = new Label();
+            words.ForeColor = Theme.Fg;
+            words.Font = Theme.Mono;
+            words.SetBounds(16, 16, 350, 40);
+            words.Text = "Downloading helper " + release.Version + "…";
+            waiting.Controls.Add(words);
+            string failure = null;
+            Thread downloading = new Thread(delegate ()
+            {
+                try
+                {
+                    string path = Updater.Download(release, delegate (double done)
+                    {
+                        try { waiting.BeginInvoke((Action)delegate { words.Text = "Downloading helper " + release.Version + "… " + (int)(done * 100) + "%"; }); } catch { }
+                    });
+                    Updater.Swap(path);
+                }
+                catch (Exception error)
+                {
+                    failure = error.Message;
+                }
+                finally
+                {
+                    try { waiting.BeginInvoke((Action)delegate { waiting.Close(); }); } catch { }
+                }
+            });
+            downloading.IsBackground = true;
+            waiting.Shown += delegate { downloading.Start(); };
+            waiting.ShowDialog(this);
+            if (failure != null)
+            {
+                Updater.CleanUp();
+                if (MessageBox.Show(this, "The update did not finish: " + failure +
+                    "\n\nWindows Defender sometimes removes a new helper as it downloads. Open the releases page to get it by hand?",
+                    Text, MessageBoxButtons.YesNo) == DialogResult.Yes)
+                {
+                    try { System.Diagnostics.Process.Start(string.IsNullOrEmpty(release.Page) ? Updater.Releases : release.Page); } catch { }
+                }
+                return;
+            }
+            try
+            {
+                List<string> args = new List<string>(Program.StartArgs);
+                args.Remove("--updated");
+                args.Add("--updated");
+                System.Diagnostics.Process.Start(Application.ExecutablePath,
+                    string.Join(" ", args.ConvertAll(a => a.Contains(" ") ? "\"" + a + "\"" : a).ToArray()));
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show(this, "Helper " + release.Version + " is in place but did not start: " + error.Message + ". Start it again by hand.", Text);
+            }
+            Quit();
+        }
+
         void EditPrinter(PrinterSettings chosen)
         {
             using (PrinterDialog dialog = new PrinterDialog(chosen))
@@ -5036,24 +5399,35 @@ namespace HueJob
 
     static class Program
     {
+        /** What the helper was started with, for starting the updated copy the same way. */
+        public static string[] StartArgs = new string[0];
+
         [STAThread]
         static void Main(string[] args)
         {
+            StartArgs = args;
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
             bool first;
             string instance = "HueJobPrinterHelper.SingleInstance";
             if (Array.IndexOf(args, "--settings") >= 0) instance += "." + string.Join(" ", args).GetHashCode().ToString("x");
             using (Mutex single = new Mutex(true, instance, out first))
             {
+                // An updated copy starts while the old one is closing: wait for it to let go.
+                if (!first && Array.IndexOf(args, "--updated") >= 0)
+                {
+                    try { first = single.WaitOne(30000); }
+                    catch (AbandonedMutexException) { first = true; }
+                }
                 if (!first)
                 {
                     MessageBox.Show("The HueJob printer helper is already running. Look for its icon in the tray.", "HueJob printer helper");
                     return;
                 }
                 bool tray = Array.IndexOf(args, "--tray") >= 0;
-                // Settings can be kept somewhere else: --settings "path	o\helper.json".
+                // Settings can be kept somewhere else: --settings "path\to\helper.json".
                 int at = Array.IndexOf(args, "--settings");
                 if (at >= 0 && at + 1 < args.Length) Settings.FilePath = Path.GetFullPath(args[at + 1]);
+                Updater.CleanUp();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new MainForm(tray));
