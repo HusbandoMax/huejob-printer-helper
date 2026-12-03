@@ -16,6 +16,7 @@ if not exist "%CSC%" set CSC=%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe
   /out:"%~dp0bin\HueJobPrinterHelper.exe" ^
   /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll ^
   /reference:System.Security.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll ^
+  /lib:"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF" /reference:PresentationCore.dll /reference:WindowsBase.dll ^
   /resource:"%~dp0sounds.json",sounds.json /resource:"%~dp0colours.json",colours.json ^
   "%~dp0HueJobPrinterHelper.cs"
 exit /b %ERRORLEVEL%

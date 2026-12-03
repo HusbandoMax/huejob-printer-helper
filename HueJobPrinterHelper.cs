@@ -1447,6 +1447,10 @@ namespace HueJob
         static readonly Dictionary<string, object[]> notes = new Dictionary<string, object[]>();
         static readonly Dictionary<string, double> lengths = new Dictionary<string, double>();
         static SoundPlayer player;
+        // Sound files play through Windows' media player (the one WPF uses): the old media
+        // control interface (MCI) fails for MP3s on some PCs with "a problem occurred in
+        // initializing MCI". Created on the window's thread, which plays it.
+        static System.Windows.Media.MediaPlayer media;
         const int Rate = 22050;
         /** Sounds of this PC's own, picked in the window's "Sounds folder". */
         public static readonly string LocalFolder = Path.Combine(
@@ -1540,6 +1544,20 @@ namespace HueJob
             if (id == FileSound)
             {
                 if (string.IsNullOrEmpty(file) || !System.IO.File.Exists(file)) return;
+                try
+                {
+                    if (media == null) media = new System.Windows.Media.MediaPlayer();
+                    media.Stop();
+                    media.Close();
+                    media.Open(new Uri(Path.GetFullPath(file)));
+                    media.Volume = gain;
+                    media.Play();
+                    return;
+                }
+                catch
+                {
+                    // Without Windows' media player, the old interface is tried.
+                }
                 mciSendString("close huejobsound", null, 0, IntPtr.Zero);
                 if (mciSendString("open \"" + file + "\" type mpegvideo alias huejobsound", null, 0, IntPtr.Zero) != 0) return;
                 mciSendString("setaudio huejobsound volume to " + (int)Math.Round(gain * 1000), null, 0, IntPtr.Zero);
