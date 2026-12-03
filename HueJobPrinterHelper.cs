@@ -96,7 +96,6 @@ namespace HueJob
         public bool? PauseAtStart { get; set; }
         public bool? AutoConfirm { get; set; }
         public bool? SkipMatchingStart { get; set; }
-        public bool? ReadTagsAfterSwap { get; set; }
         public bool? PrintLevelBed { get; set; }
         public bool? PrintTimelapse { get; set; }
         public bool? PrintFlowCali { get; set; }
@@ -163,8 +162,6 @@ namespace HueJob
         public bool AutoConfirm;
         /** Let the print start without the start pause when every slot already matches. */
         public bool SkipMatchingStart = true;
-        /** At a swap pause, ask the AMS to read a refilled slot's tag. */
-        public bool ReadTagsAfterSwap;
         /** The options a print sent from the helper starts with: the last ones used. */
         public bool PrintLevelBed = true, PrintTimelapse, PrintFlowCali, PrintLayerInspect = true;
         /** A folder watched for sliced files to offer to print; empty when none. */
@@ -193,7 +190,6 @@ namespace HueJob
                 if (saved.PauseAtStart.HasValue) settings.PauseAtStart = saved.PauseAtStart.Value;
                 if (saved.AutoConfirm.HasValue) settings.AutoConfirm = saved.AutoConfirm.Value;
                 if (saved.SkipMatchingStart.HasValue) settings.SkipMatchingStart = saved.SkipMatchingStart.Value;
-                if (saved.ReadTagsAfterSwap.HasValue) settings.ReadTagsAfterSwap = saved.ReadTagsAfterSwap.Value;
                 if (saved.PrintLevelBed.HasValue) settings.PrintLevelBed = saved.PrintLevelBed.Value;
                 if (saved.PrintTimelapse.HasValue) settings.PrintTimelapse = saved.PrintTimelapse.Value;
                 if (saved.PrintFlowCali.HasValue) settings.PrintFlowCali = saved.PrintFlowCali.Value;
@@ -239,7 +235,6 @@ namespace HueJob
             saved.PauseAtStart = PauseAtStart;
             saved.AutoConfirm = AutoConfirm;
             saved.SkipMatchingStart = SkipMatchingStart;
-            saved.ReadTagsAfterSwap = ReadTagsAfterSwap;
             saved.PrintLevelBed = PrintLevelBed;
             saved.PrintTimelapse = PrintTimelapse;
             saved.PrintFlowCali = PrintFlowCali;
@@ -2865,8 +2860,6 @@ namespace HueJob
         public Dictionary<int, SwapMark> Marks = new Dictionary<int, SwapMark>();
         /** Slots seen with no filament during a pause: slot to pause number. */
         public Dictionary<int, int> SeenOut = new Dictionary<int, int>();
-        /** Slots whose tag the helper asked the AMS to read, as "pause:slot". */
-        public HashSet<string> TagAsked = new HashSet<string>();
         // Worked out on each update:
         public string Phase = "";
         public int Pause;
@@ -2908,7 +2901,7 @@ namespace HueJob
         }
 
         /** Follows the feeder sensors through a swap pause, marking slots pulled out and refilled. */
-        static void FollowSwaps(PrinterView v, GateState st, Settings settings, Func<int, int, bool> readTag)
+        static void FollowSwaps(PrinterView v, GateState st)
         {
             Dictionary<int, AmsTrayView> trays = new Dictionary<int, AmsTrayView>();
             foreach (AmsUnitView unit in v.Ams) foreach (AmsTrayView tray in unit.Trays) trays[tray.Slot] = tray;
@@ -2948,17 +2941,10 @@ namespace HueJob
                     mark.How = "seen";
                     st.Marks[swap.Key] = mark;
                 }
-                // Asking the AMS to read the new spool's tag, once per slot and pause, when set to.
-                string asked = here.Number + ":" + swap.Key;
-                if (settings.ReadTagsAfterSwap && HelperBuild.CanControl && !st.TagAsked.Contains(asked))
-                {
-                    st.TagAsked.Add(asked);
-                    readTag(tray.Unit, tray.Tray);
-                }
             }
         }
 
-        public GateState Update(PrinterView v, Settings settings, Func<string, bool> send, Func<int, int, bool> readTag)
+        public GateState Update(PrinterView v, Settings settings, Func<string, bool> send)
         {
             GateState st = StateFor(v);
             st.Phase = "";
@@ -2981,7 +2967,7 @@ namespace HueJob
                 }
             }
             if (!settings.CheckAms || v.Sheet == null) return st;
-            FollowSwaps(v, st, settings, readTag);
+            FollowSwaps(v, st);
             AmsCheckResult check = AmsCheck.Run(v, st.Marks);
             st.Check = check;
             if (check == null) return st;
@@ -4149,7 +4135,6 @@ namespace HueJob
         readonly ToggleSwitch pauseAtStart = new ToggleSwitch();
         readonly ToggleSwitch autoConfirm = new ToggleSwitch();
         readonly ToggleSwitch skipMatchingStart = new ToggleSwitch();
-        readonly ToggleSwitch readTags = new ToggleSwitch();
         readonly Label watchText = new Label();
         FileSystemWatcher folderWatch;
         readonly Dictionary<string, DateTime> noticed = new Dictionary<string, DateTime>();
@@ -4383,8 +4368,6 @@ namespace HueJob
                 y = Toggle(skipMatchingStart, settings.SkipMatchingStart, x, y + 6, w, delegate { settings.SkipMatchingStart = skipMatchingStart.Checked; Save(); });
                 autoConfirm.Text = "Resume by itself (after " + AmsGate.AutoSeconds + " s) when every slot matches";
                 y = Toggle(autoConfirm, settings.AutoConfirm, x, y + 6, w, delegate { settings.AutoConfirm = autoConfirm.Checked; Save(); });
-                readTags.Text = "At a swap, ask the AMS to read the new spool's tag (to try)";
-                y = Toggle(readTags, settings.ReadTagsAfterSwap, x, y + 6, w, delegate { settings.ReadTagsAfterSwap = readTags.Checked; Save(); });
             }
             else
             {
@@ -4702,7 +4685,7 @@ namespace HueJob
             foreach (PrinterView v in views)
             {
                 PrinterLink l = byId[v.Id];
-                GateState gate = amsGate.Update(v, settings, l.Send, l.ReadTag);
+                GateState gate = amsGate.Update(v, settings, l.Send);
                 nextGates[v.Id] = gate;
                 snapshots[v.Id] = AmsGate.Snapshot(gate);
             }
