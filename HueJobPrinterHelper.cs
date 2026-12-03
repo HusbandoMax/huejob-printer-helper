@@ -420,6 +420,9 @@ namespace HueJob
          * may send only the unit or tray that changed, so units and trays merge by
          * id; a tray sent with nothing but its id has been emptied.
          */
+        /** Everything the printer has reported, merged, for RawReport. */
+        readonly Dictionary<string, object> rawReport = new Dictionary<string, object>();
+
         void MergeAms(object raw)
         {
             long bits;
@@ -899,6 +902,7 @@ namespace HueJob
                             if (report == null || !report.TryGetValue("print", out printObject)) continue;
                             Dictionary<string, object> fields = printObject as Dictionary<string, object>;
                             if (fields == null) continue;
+                            RawReport.Add(Settings, rawReport, fields, Encoding.UTF8.GetString(body, skip, body.Length - skip));
                             string logLine = null;
                             lock (gate)
                             {
@@ -1613,6 +1617,86 @@ namespace HueJob
      * Bambu publishes no full list; codes are added as prints show them. Every pause and
      * failure is written to pauses.log beside the settings, so new ones can be looked up.
      */
+    /**
+     * Keeps what each printer reports in files beside the settings, so a problem can be looked into
+     * with every field the printer sent: printer-SERIAL.json holds the latest of every field (written
+     * at most every two seconds) and printer-SERIAL.log every message as it came (kept under 2 MB).
+     */
+    static class RawReport
+    {
+        static readonly Dictionary<string, DateTime> written = new Dictionary<string, DateTime>();
+
+        public static void Add(PrinterSettings printer, Dictionary<string, object> merged, Dictionary<string, object> fields, string message)
+        {
+            try
+            {
+                string folder = Path.GetDirectoryName(Settings.FilePath);
+                string name = "printer-" + System.Text.RegularExpressions.Regex.Replace(printer.Serial ?? "unknown", "[^A-Za-z0-9]", "");
+                Directory.CreateDirectory(folder);
+                lock (written)
+                {
+                    Merge(merged, fields);
+                    string log = Path.Combine(folder, name + ".log");
+                    FileInfo info = new FileInfo(log);
+                    if (info.Exists && info.Length > 2 * 1024 * 1024)
+                    {
+                        string old = log + ".old";
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(log, old);
+                    }
+                    File.AppendAllText(log, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "\t" + message.Replace("\r", "").Replace("\n", "") + Environment.NewLine, Encoding.UTF8);
+                    DateTime last;
+                    if (written.TryGetValue(name, out last) && (DateTime.Now - last).TotalSeconds < 2) return;
+                    written[name] = DateTime.Now;
+                    Dictionary<string, object> file = new Dictionary<string, object>();
+                    file["saved"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                    file["printer"] = printer.Name;
+                    file["print"] = merged;
+                    JavaScriptSerializer json = new JavaScriptSerializer();
+                    json.MaxJsonLength = int.MaxValue;
+                    File.WriteAllText(Path.Combine(folder, name + ".json"), json.Serialize(file), Encoding.UTF8);
+                }
+            }
+            catch { }
+        }
+
+        /** Copies a report into the merged one: objects merge key by key, AMS units and trays by their id. */
+        static void Merge(Dictionary<string, object> into, Dictionary<string, object> from)
+        {
+            foreach (KeyValuePair<string, object> pair in from)
+            {
+                Dictionary<string, object> child = pair.Value as Dictionary<string, object>;
+                object[] list = pair.Value as object[];
+                object had;
+                into.TryGetValue(pair.Key, out had);
+                if (child != null && had is Dictionary<string, object>) Merge((Dictionary<string, object>)had, child);
+                else if (child != null) { Dictionary<string, object> copy = new Dictionary<string, object>(); Merge(copy, child); into[pair.Key] = copy; }
+                else if (list != null && had is object[] && list.Length > 0 && IdOf(list[0]) != null)
+                {
+                    List<object> items = new List<object>((object[])had);
+                    foreach (object item in list)
+                    {
+                        string id = IdOf(item);
+                        int at = items.FindIndex(x => IdOf(x) == id);
+                        Dictionary<string, object> itemFields = item as Dictionary<string, object>;
+                        if (at >= 0 && items[at] is Dictionary<string, object> && itemFields != null) Merge((Dictionary<string, object>)items[at], itemFields);
+                        else if (at >= 0) items[at] = item;
+                        else items.Add(item);
+                    }
+                    into[pair.Key] = items.ToArray();
+                }
+                else into[pair.Key] = pair.Value;
+            }
+        }
+
+        static string IdOf(object item)
+        {
+            Dictionary<string, object> fields = item as Dictionary<string, object>;
+            object id;
+            return fields != null && fields.TryGetValue("id", out id) && id != null ? Convert.ToString(id) : null;
+        }
+    }
+
     static class PauseCodes
     {
         public const string WikiUrl = "https://wiki.bambulab.com/en/hms/error-code";
