@@ -1526,7 +1526,7 @@ namespace HueJob
         public static string TrayLabel(AmsTrayView tray)
         {
             if (tray == null) return "no such slot";
-            if (tray.Empty) return "empty";
+            if (tray.Empty) return tray.Present == 1 ? "filament the AMS has not read" : "empty";
             return SpoolNames.Label(tray);
         }
 
@@ -1593,6 +1593,8 @@ namespace HueJob
                 if (marks != null) marks.TryGetValue(want.Slot, out mark);
                 if (row.Have == null) row.Problem = "the AMS has no such slot";
                 else if (row.Have.Present == 0) row.Problem = "no filament in the slot";
+                else if (row.Have.Empty && row.Have.Present == 1)
+                    row.Problem = "it has filament the AMS has not read (re-read the slot on the printer)";
                 else if (row.Have.Empty) row.Problem = "the slot is empty";
                 else if (MarkHolds(mark, want, row.Have)) row.Swapped = true;
                 else if (row.Have.Colour.Length == 0) row.Problem = "the printer does not say its colour";
@@ -3004,6 +3006,11 @@ namespace HueJob
                             string line = "empty", colourName = "";
                             bool near = false;
                             if (pulled) line = "no filament in";
+                            else if (tray.Empty && tray.Present == 1 && !swapped)
+                            {
+                                line = "filament in";
+                                colourName = "not read";
+                            }
                             else if (swapped)
                             {
                                 line = "swapped";
