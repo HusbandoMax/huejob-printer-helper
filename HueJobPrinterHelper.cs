@@ -95,6 +95,8 @@ namespace HueJob
         public bool? CheckAms { get; set; }
         public bool? PauseAtStart { get; set; }
         public bool? AutoConfirm { get; set; }
+        public bool? SkipMatchingStart { get; set; }
+        public bool? ReadTagsAfterSwap { get; set; }
     }
 
     public class PrinterSettings
@@ -154,6 +156,10 @@ namespace HueJob
         public bool PauseAtStart = true;
         /** Resume by itself, after a short countdown, when everything matches. */
         public bool AutoConfirm;
+        /** Let the print start without the start pause when every slot already matches. */
+        public bool SkipMatchingStart = true;
+        /** At a swap pause, ask the AMS to read a refilled slot's tag. */
+        public bool ReadTagsAfterSwap;
 
         public static Settings Load()
         {
@@ -177,6 +183,8 @@ namespace HueJob
                 if (saved.CheckAms.HasValue) settings.CheckAms = saved.CheckAms.Value;
                 if (saved.PauseAtStart.HasValue) settings.PauseAtStart = saved.PauseAtStart.Value;
                 if (saved.AutoConfirm.HasValue) settings.AutoConfirm = saved.AutoConfirm.Value;
+                if (saved.SkipMatchingStart.HasValue) settings.SkipMatchingStart = saved.SkipMatchingStart.Value;
+                if (saved.ReadTagsAfterSwap.HasValue) settings.ReadTagsAfterSwap = saved.ReadTagsAfterSwap.Value;
                 if (saved.Printers != null)
                 {
                     foreach (SavedPrinter p in saved.Printers)
@@ -216,6 +224,8 @@ namespace HueJob
             saved.CheckAms = CheckAms;
             saved.PauseAtStart = PauseAtStart;
             saved.AutoConfirm = AutoConfirm;
+            saved.SkipMatchingStart = SkipMatchingStart;
+            saved.ReadTagsAfterSwap = ReadTagsAfterSwap;
             saved.Printers = new List<SavedPrinter>();
             foreach (PrinterSettings p in Printers)
             {
@@ -251,6 +261,8 @@ namespace HueJob
         string jobKey = "";
         string jobName = "";
         List<string> jobSheet;
+        /** The print's colour bands, from the bed up, when its file lists them. */
+        List<string> jobBands;
         string jobError = "";
         /** Where the sheet came from: the print's file, or HueJob's saved notes. */
         string jobSource = "";
@@ -267,6 +279,19 @@ namespace HueJob
         // The AMS: each unit's trays by id, with the fields last reported for each.
         readonly SortedDictionary<int, SortedDictionary<int, Dictionary<string, object>>> ams =
             new SortedDictionary<int, SortedDictionary<int, Dictionary<string, object>>>();
+        /**
+         * Which slots have filament in their feeder, bit (unit * 4 + tray), from the AMS
+         * report's tray_exist_bits; -1 until the printer says. Unlike a slot's details,
+         * which the printer keeps from the spool's tag until it reads a new one (and it
+         * does not read tags while paused), this follows the feeder's sensor.
+         */
+        long trayExist = -1;
+        long trayReading = -1;
+        /** The printer's health messages (HMS), as "0700_8010_0002_0001". */
+        List<string> hms = new List<string>();
+        /** Counts prints started while the helper watched, so a print run again under the same name is new. */
+        int run;
+        string lastState = "";
         string requestTopic = "";
         volatile bool stopped;
         TcpClient tcp;
@@ -322,6 +347,8 @@ namespace HueJob
                         t["colour"] = tray.Colour;
                         t["tagged"] = tray.Tagged;
                         t["idx"] = tray.Idx;
+                        if (tray.Present >= 0) t["present"] = tray.Present == 1;
+                        if (tray.Reading) t["reading"] = true;
                         trays.Add(t);
                     }
                     Dictionary<string, object> u = new Dictionary<string, object>();
@@ -330,6 +357,7 @@ namespace HueJob
                     units.Add(u);
                 }
                 state["ams"] = units;
+                if (hms.Count > 0) state["hms"] = new List<string>(hms);
                 // Whether HueJob's Printer panel may offer to resume this printer through the helper.
                 state["canResume"] = HelperBuild.CanControl;
                 if (jobName.Length > 0)
@@ -337,6 +365,7 @@ namespace HueJob
                     Dictionary<string, object> job = new Dictionary<string, object>();
                     job["name"] = jobName;
                     if (jobSheet != null) job["sheet"] = jobSheet;
+                    if (jobBands != null && jobBands.Count > 0) job["bands"] = jobBands;
                     if (jobError.Length > 0) job["error"] = jobError;
                     state["job"] = job;
                 }
@@ -361,7 +390,11 @@ namespace HueJob
                 view.Percent = Number("mc_percent");
                 view.File = Text("subtask_name");
                 view.Ams = AmsUnits();
+                view.Error = Number("print_error");
+                view.Hms = new List<string>(hms);
+                view.Run = run;
                 view.Sheet = jobSheet == null ? null : SwapSheet.Parse(jobSheet);
+                view.Bands = jobBands == null ? new List<ColourBand>() : ColourBand.Parse(jobBands);
                 view.SheetError = jobError;
                 view.SheetSource = jobSource;
                 return view;
@@ -389,6 +422,9 @@ namespace HueJob
          */
         void MergeAms(object raw)
         {
+            long bits;
+            if (HexBits(Get(raw as Dictionary<string, object>, "tray_exist_bits"), out bits)) trayExist = bits;
+            if (HexBits(Get(raw as Dictionary<string, object>, "tray_reading_bits"), out bits)) trayReading = bits;
             object[] units = List(Get(raw as Dictionary<string, object>, "ams"));
             if (units == null) return;
             foreach (object u in units)
@@ -425,6 +461,37 @@ namespace HueJob
             }
         }
 
+        static bool HexBits(object value, out long bits)
+        {
+            bits = 0;
+            string text = Convert.ToString(value).Trim();
+            return text.Length > 0 && text.Length <= 15 &&
+                long.TryParse(text, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out bits);
+        }
+
+        /** The printer's health messages: each an attribute and a code, written as Bambu's wiki writes them. */
+        static List<string> ReadHms(object raw)
+        {
+            List<string> codes = new List<string>();
+            object[] items = List(raw);
+            if (items == null) return codes;
+            foreach (object item in items)
+            {
+                Dictionary<string, object> entry = item as Dictionary<string, object>;
+                if (entry == null) continue;
+                try
+                {
+                    long attr = Convert.ToInt64(Get(entry, "attr")), code = Convert.ToInt64(Get(entry, "code"));
+                    codes.Add(string.Format("{0:X4}_{1:X4}_{2:X4}_{3:X4}", (attr >> 16) & 0xFFFF, attr & 0xFFFF, (code >> 16) & 0xFFFF, code & 0xFFFF));
+                }
+                catch
+                {
+                    // A message this cannot read.
+                }
+            }
+            return codes;
+        }
+
         /** What each AMS slot holds, numbered as a swap sheet numbers slots. Call inside the lock. */
         List<AmsUnitView> AmsUnits()
         {
@@ -445,6 +512,9 @@ namespace HueJob
                     t.Colour = t.Empty ? "" : AmsCheck.HexColour(Convert.ToString(Get(tray.Value, "tray_color")));
                     t.Tagged = Convert.ToString(Get(tray.Value, "tag_uid")).Trim().Trim('0').Length > 0;
                     t.Idx = Convert.ToString(Get(tray.Value, "tray_info_idx")).Trim();
+                    int bit = unit.Key * 4 + tray.Key;
+                    t.Present = trayExist < 0 || bit > 62 ? -1 : (int)((trayExist >> bit) & 1);
+                    t.Reading = trayReading > 0 && bit <= 62 && ((trayReading >> bit) & 1) == 1;
                     view.Trays.Add(t);
                 }
                 units.Add(view);
@@ -468,6 +538,35 @@ namespace HueJob
                 string body = "{\"print\":{\"sequence_id\":\"" + (Environment.TickCount & 0xFFFF) +
                     "\",\"command\":\"" + command + "\",\"param\":\"\"}}";
                 Write(Packet(0x30, Concat(Str(requestTopic), Encoding.UTF8.GetBytes(body))));
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+#endif
+        }
+
+        /**
+         * Asks the AMS to read the tag of the spool in a slot, as Bambu Studio's button
+         * for it does. False when it could not be sent.
+         */
+        public bool ReadTag(int unit, int tray)
+        {
+#if !PRINTER_CONTROL
+            return false;
+#else
+            if (unit < 0 || unit > 127 || tray < 0 || tray > 3) return false;
+            lock (gate)
+            {
+                if (!connected || requestTopic.Length == 0) return false;
+            }
+            try
+            {
+                string body = "{\"print\":{\"sequence_id\":\"" + (Environment.TickCount & 0xFFFF) +
+                    "\",\"command\":\"ams_get_rfid\",\"ams_id\":" + unit + ",\"slot_id\":" + tray + "}}";
+                Write(Packet(0x30, Concat(Str(requestTopic), Encoding.UTF8.GetBytes(body))));
+                PauseCodes.Log(string.Format("{0:yyyy-MM-dd HH:mm:ss}	{1}	asked the AMS to read slot {2}", DateTime.Now, Settings.Name, unit * 4 + tray + 1));
                 return true;
             }
             catch
@@ -540,6 +639,7 @@ namespace HueJob
                     jobKey = key;
                     jobName = task;
                     jobSheet = null;
+                    jobBands = null;
                     jobError = "";
                     jobSource = "";
                     jobTries = 0;
@@ -593,6 +693,13 @@ namespace HueJob
                 {
                     jobBusy = false;
                     if (jobKey != mine) return;
+                    jobBands = null;
+                    int split = sheet == null ? -1 : sheet.IndexOf(JobReader.BandsStart);
+                    if (split >= 0)
+                    {
+                        jobBands = sheet.GetRange(split + 1, sheet.Count - split - 1);
+                        sheet = sheet.GetRange(0, split);
+                    }
                     jobSheet = sheet;
                     jobError = failure;
                     jobSource = source;
@@ -792,6 +899,7 @@ namespace HueJob
                             if (report == null || !report.TryGetValue("print", out printObject)) continue;
                             Dictionary<string, object> fields = printObject as Dictionary<string, object>;
                             if (fields == null) continue;
+                            string logLine = null;
                             lock (gate)
                             {
                                 foreach (string field in Fields)
@@ -801,7 +909,28 @@ namespace HueJob
                                 }
                                 object amsReport;
                                 if (fields.TryGetValue("ams", out amsReport)) MergeAms(amsReport);
+                                object hmsReport;
+                                if (fields.TryGetValue("hms", out hmsReport)) hms = ReadHms(hmsReport);
+                                string state = Text("gcode_state");
+                                if (state.Length > 0 && state != lastState)
+                                {
+                                    // A print starting after a finished, failed, cancelled or idle one is a new print,
+                                    // even under the same name: its sheet is read again and its checks start afresh.
+                                    bool wasDone = lastState == "FINISH" || lastState == "FAILED" || lastState == "IDLE";
+                                    bool isOn = state == "PREPARE" || state == "RUNNING" || state == "PAUSE";
+                                    if (wasDone && isOn)
+                                    {
+                                        run++;
+                                        jobKey = "";
+                                    }
+                                    if (state == "PAUSE" || state == "FAILED")
+                                        logLine = string.Format("{0:yyyy-MM-dd HH:mm:ss}\t{1}\t{2}\tlayer {3}\tstage {4}\terror {5}\thms {6}\t{7}",
+                                            DateTime.Now, Settings.Name, state, Number("layer_num"), Number("stg_cur"),
+                                            PauseCodes.Hex(Number("print_error")), string.Join(",", hms.ToArray()), Text("subtask_name"));
+                                    lastState = state;
+                                }
                             }
+                            if (logLine != null) PauseCodes.Log(logLine);
                             MaybeReadJob();
                         }
                         catch
@@ -966,6 +1095,9 @@ namespace HueJob
     {
         public const string Start = "HueJob swap sheet:";
         public const string End = "End of the HueJob swap sheet.";
+        /** The colour bands HueJob writes after the sheet; read with it and split off by the link. */
+        public const string BandsStart = "HueJob colour bands:";
+        public const string BandsEnd = "End of the HueJob colour bands.";
 
         /**
          * The swap sheet of the print the printer names, or null when no file of it on
@@ -1061,6 +1193,13 @@ namespace HueJob
                     sheet.Add(part.TrimEnd());
                 while (sheet.Count > 0 && sheet[0].Length == 0) sheet.RemoveAt(0);
                 while (sheet.Count > 0 && sheet[sheet.Count - 1].Length == 0) sheet.RemoveAt(sheet.Count - 1);
+                int bandsAt = notes.IndexOf(BandsStart), bandsEnd = notes.IndexOf(BandsEnd);
+                if (bandsAt >= 0 && bandsEnd > bandsAt)
+                {
+                    sheet.Add(BandsStart);
+                    foreach (string part in notes.Substring(bandsAt + BandsStart.Length, bandsEnd - bandsAt - BandsStart.Length).Split('\n'))
+                        if (part.Trim().Length > 0) sheet.Add(part.Trim());
+                }
                 return sheet;
             }
             return null;
@@ -1091,8 +1230,47 @@ namespace HueJob
         public string Id, Name, State, File, SheetError, SheetSource = "";
         public bool Connected;
         public int Layer, TotalLayers, RemainingMin, Stage, Percent;
+        /** The printer's print_error, 0 when none; -1 when it has not said. */
+        public int Error = -1;
+        public List<string> Hms = new List<string>();
+        /** Counts prints started while the helper watched. */
+        public int Run;
         public SwapSheet Sheet;
+        public List<ColourBand> Bands = new List<ColourBand>();
         public List<AmsUnitView> Ams = new List<AmsUnitView>();
+    }
+
+    /** One run of layers printed in one spool, as HueJob lists them after the swap sheet. */
+    class ColourBand
+    {
+        public int FirstLayer, LastLayer, Slot;
+        public string Name = "";
+        /** #RRGGBB, or "" when the line gives none. */
+        public string Colour = "";
+
+        static readonly System.Text.RegularExpressions.Regex Line =
+            new System.Text.RegularExpressions.Regex(@"^Layers (\d+)-(\d+) \(([\d.]+)-([\d.]+) mm\), slot (\d+): (.+)$");
+        static readonly System.Text.RegularExpressions.Regex Code =
+            new System.Text.RegularExpressions.Regex(@"\((#[0-9A-Fa-f]{6})\)\s*$");
+
+        public static List<ColourBand> Parse(List<string> lines)
+        {
+            List<ColourBand> bands = new List<ColourBand>();
+            foreach (string raw in lines)
+            {
+                System.Text.RegularExpressions.Match m = Line.Match(raw.Trim());
+                if (!m.Success) continue;
+                ColourBand band = new ColourBand();
+                band.FirstLayer = int.Parse(m.Groups[1].Value);
+                band.LastLayer = int.Parse(m.Groups[2].Value);
+                band.Slot = int.Parse(m.Groups[5].Value);
+                band.Name = m.Groups[6].Value.Trim();
+                System.Text.RegularExpressions.Match c = Code.Match(band.Name);
+                band.Colour = c.Success ? c.Groups[1].Value.ToUpperInvariant() : "";
+                bands.Add(band);
+            }
+            return bands;
+        }
     }
 
     // ---- The AMS against the swap sheet ----------------------------------------------------
@@ -1105,6 +1283,10 @@ namespace HueJob
         public string Type = "", Name = "", Colour = "";
         /** Bambu filament id, such as "GFA00" for PLA Basic, when the printer says. */
         public string Idx = "";
+        /** Filament in the slot's feeder: 1 yes, 0 no, -1 when the printer has not said. */
+        public int Present = -1;
+        /** The AMS is reading this slot's tag. */
+        public bool Reading;
     }
 
     class AmsUnitView
@@ -1127,6 +1309,24 @@ namespace HueJob
         public AmsTrayView Have;
         public bool Ok;
         public string Problem = "";
+        /** This slot changes spool at the pause being checked. */
+        public bool Swap;
+        /** Counted as swapped though the printer still shows the old spool: seen pulled out and refilled, or confirmed. */
+        public bool Swapped;
+    }
+
+    /**
+     * A slot swapped during a pause. The AMS does not read a spool's tag while the
+     * printer is paused, so the printer goes on reporting the old spool. The swap
+     * stands for as long as the printer reports that same old spool for the slot.
+     */
+    class SwapMark
+    {
+        public SpoolWant Want;
+        public string StaleColour = "";
+        public string StaleIdx = "";
+        /** "seen" when the feeder sensor saw the spool go out and come back, "confirmed" when someone confirmed it. */
+        public string How = "";
     }
 
     class AmsCheckResult
@@ -1330,12 +1530,41 @@ namespace HueJob
             return SpoolNames.Label(tray);
         }
 
-        /** The check for where the printer is, or null when there is no sheet or nothing known of the AMS. */
-        public static AmsCheckResult Run(SwapSheet sheet, List<AmsUnitView> ams, string state, int layer)
+        /** Slots whose spool changes at a pause, with the spool they change to. */
+        public static Dictionary<int, SpoolWant> SwapsAt(SwapSheet sheet, int pause)
         {
+            Dictionary<int, SpoolWant> swaps = new Dictionary<int, SpoolWant>();
+            if (sheet == null || pause < 1) return swaps;
+            Dictionary<int, SpoolWant> before = new Dictionary<int, SpoolWant>();
+            foreach (SpoolWant want in Wanted(sheet, pause - 1)) before[want.Slot] = want;
+            foreach (SpoolWant want in Wanted(sheet, pause))
+            {
+                SpoolWant old;
+                if (!before.TryGetValue(want.Slot, out old) || old.Colour != want.Colour || old.Name != want.Name) swaps[want.Slot] = want;
+            }
+            return swaps;
+        }
+
+        /** Whether a swap mark still stands for a slot: same spool wanted, and the printer still reports the old one. */
+        public static bool MarkHolds(SwapMark mark, SpoolWant want, AmsTrayView have)
+        {
+            if (mark == null || have == null || have.Empty) return false;
+            bool sameWant = want.Colour.Length > 0 && mark.Want.Colour.Length > 0
+                ? SameSpoolColour(want.Colour, mark.Want.Colour)
+                : want.Name == mark.Want.Name;
+            return sameWant && have.Colour == mark.StaleColour && have.Idx == mark.StaleIdx;
+        }
+
+        /** The check for where the printer is, or null when there is no sheet or nothing known of the AMS. */
+        public static AmsCheckResult Run(PrinterView v, Dictionary<int, SwapMark> marks)
+        {
+            SwapSheet sheet = v.Sheet;
+            List<AmsUnitView> ams = v.Ams;
+            string state = v.State;
+            int layer = v.Layer;
             if (sheet == null || ams == null || ams.Count == 0) return null;
             AmsCheckResult result = new AmsCheckResult();
-            SwapPause here = state == "PAUSE" ? sheet.PauseAt(layer) : null;
+            SwapPause here = PauseCodes.SwapAt(v);
             if (here != null)
             {
                 result.Phase = "pause";
@@ -1353,13 +1582,19 @@ namespace HueJob
             Dictionary<int, AmsTrayView> trays = new Dictionary<int, AmsTrayView>();
             foreach (AmsUnitView unit in ams) foreach (AmsTrayView tray in unit.Trays) trays[tray.Slot] = tray;
             result.Ok = true;
+            Dictionary<int, SpoolWant> swaps = result.Phase == "pause" ? SwapsAt(sheet, result.Pause) : new Dictionary<int, SpoolWant>();
             foreach (SpoolWant want in Wanted(sheet, result.Pause))
             {
                 SlotRow row = new SlotRow();
                 row.Want = want;
+                row.Swap = swaps.ContainsKey(want.Slot);
                 trays.TryGetValue(want.Slot, out row.Have);
+                SwapMark mark = null;
+                if (marks != null) marks.TryGetValue(want.Slot, out mark);
                 if (row.Have == null) row.Problem = "the AMS has no such slot";
+                else if (row.Have.Present == 0) row.Problem = "no filament in the slot";
                 else if (row.Have.Empty) row.Problem = "the slot is empty";
+                else if (MarkHolds(mark, want, row.Have)) row.Swapped = true;
                 else if (row.Have.Colour.Length == 0) row.Problem = "the printer does not say its colour";
                 else if (want.Colour.Length > 0 && !SameSpoolColour(want.Colour, row.Have.Colour))
                     row.Problem = "it holds " + TrayLabel(row.Have);
@@ -1368,6 +1603,119 @@ namespace HueJob
                 result.Rows.Add(row);
             }
             return result.Rows.Count > 0 ? result : null;
+        }
+    }
+
+    /**
+     * What the printer's codes mean, the same list as the Printer panel's (printWatch.ts).
+     * Bambu publishes no full list; codes are added as prints show them. Every pause and
+     * failure is written to pauses.log beside the settings, so new ones can be looked up.
+     */
+    static class PauseCodes
+    {
+        public const string WikiUrl = "https://wiki.bambulab.com/en/hms/error-code";
+        public static readonly string LogPath = Path.Combine(Path.GetDirectoryName(Settings.FilePath), "pauses.log");
+
+        /** A print_error as Bambu's wiki writes it, "0700_8010"; "" for none. */
+        public static string Hex(int error)
+        {
+            if (error <= 0) return "";
+            return string.Format("{0:X4}_{1:X4}", (error >> 16) & 0xFFFF, error & 0xFFFF);
+        }
+
+        /** The pause a print file asks for (M400 U1), as an X1 Carbon reported it at a HueJob swap. */
+        public static bool IsFilePause(int error)
+        {
+            return error == 0x03008013;
+        }
+
+        /** A print stopped on purpose, from the printer, Bambu Studio or Handy. */
+        public static bool IsCancel(int error)
+        {
+            return error == 0 || error == 0x0300400C;
+        }
+
+        /** Pauses the printer makes for a problem (stg_cur), never a swap. */
+        public static bool IsProblemStage(int stage)
+        {
+            switch (stage)
+            {
+                case 6: case 17: case 20: case 21: case 23: case 26: case 27: case 32: case 34: case 35: return true;
+                default: return false;
+            }
+        }
+
+        /** What a print_error means, or null when it is none or not on the list. */
+        public static string Describe(int error)
+        {
+            if (error <= 0) return null;
+            if (IsFilePause(error)) return "a pause in the print file";
+            if (error == 0x0300400C) return "the print was cancelled";
+            int module = (error >> 16) & 0xFFFF, code = error & 0xFFFF;
+            if ((module & 0xFF00) == 0x0700)
+            {
+                string unit = (module & 0xFF) == 0xFF ? "the AMS" : "AMS " + (char)('A' + (module & 0xFF));
+                if (code == 0x8010) return unit + ": the assist motor is overloaded, a spool or its filament is stuck or tangled";
+            }
+            return null;
+        }
+
+        /** The printer's own reason for a pause or failure, in words, with its code. Null when it gives none. */
+        public static string Reason(int error, int stage, List<string> hms)
+        {
+            string code = Hex(error);
+            string words = Describe(error);
+            if (words == null && !IsFilePause(error)) words = StageReason(stage);
+            if (words != null) return code.Length > 0 && !IsFilePause(error) ? words + " (code " + code + ")" : words;
+            if (code.Length > 0) return "printer code " + code + ", see Bambu's list of error codes";
+            if (hms != null && hms.Count > 0) return "health message " + hms[0] + ", see Bambu's list of error codes";
+            return null;
+        }
+
+        /** The same words as the Printer panel (pauseReason in printWatch.ts). */
+        static string StageReason(int stage)
+        {
+            switch (stage)
+            {
+                case 5: return "a pause in the print file";
+                case 6: return "the filament ran out";
+                case 16: return "paused from the printer or the app";
+                case 17: return "the front cover fell off";
+                case 20: return "a nozzle temperature problem";
+                case 21: return "a bed temperature problem";
+                case 23: return "the toolhead lost steps";
+                case 26: return "the AMS was lost";
+                case 27: return "the heatbreak fan is too slow";
+                case 30: return "a pause in the print file";
+                case 32: return "filament wrapped round the nozzle";
+                case 34: return "a problem with the first layer";
+                case 35: return "a clogged nozzle";
+                default: return null;
+            }
+        }
+
+        /** The swap the printer stopped for, or null when this pause is not one (a problem, or no sheet). */
+        public static SwapPause SwapAt(PrinterView v)
+        {
+            if (v == null || v.State != "PAUSE" || v.Sheet == null) return null;
+            if (v.Error > 0 && !IsFilePause(v.Error)) return null;
+            if (IsProblemStage(v.Stage)) return null;
+            return v.Sheet.PauseAt(v.Layer);
+        }
+
+        public static void Log(string line)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(LogPath));
+                FileInfo info = new FileInfo(LogPath);
+                if (info.Exists && info.Length > 256 * 1024) File.Delete(LogPath);
+                File.AppendAllText(LogPath, line + Environment.NewLine, Encoding.UTF8);
+            }
+            catch
+            {
+                // The log is a help, not a need.
+            }
         }
     }
 
@@ -1422,9 +1770,10 @@ namespace HueJob
             return best;
         }
 
+        /** A Bambu printer moves on to a pause's layer before it stops: the pause is done once it reports that layer. */
         public SwapPause NextPause(int layer)
         {
-            foreach (SwapPause pause in Pauses) if (pause.Layer > layer + 1) return pause;
+            foreach (SwapPause pause in Pauses) if (pause.Layer > layer) return pause;
             return null;
         }
     }
@@ -1938,6 +2287,7 @@ namespace HueJob
     class GateState
     {
         public string Job = "";
+        public int Run;
         public bool StartDone;
         public bool PausedByUs;
         public int PauseTries;
@@ -1946,6 +2296,14 @@ namespace HueJob
         public string AutoKey = "";
         public DateTime AutoAt = DateTime.MinValue;
         public DateTime ResumeSentAt = DateTime.MinValue;
+        /** The layer the printer was resumed at from here, -1 for none. */
+        public int ResumeLayer = -1;
+        /** Slots swapped during a pause, which the printer still reports as the old spool. */
+        public Dictionary<int, SwapMark> Marks = new Dictionary<int, SwapMark>();
+        /** Slots seen with no filament during a pause: slot to pause number. */
+        public Dictionary<int, int> SeenOut = new Dictionary<int, int>();
+        /** Slots whose tag the helper asked the AMS to read, as "pause:slot". */
+        public HashSet<string> TagAsked = new HashSet<string>();
         // Worked out on each update:
         public string Phase = "";
         public int Pause;
@@ -1958,24 +2316,85 @@ namespace HueJob
 
     /**
      * Holds a print for the AMS check: pauses the printer before the first layer
-     * until the spools are confirmed, and at each of the print's own pauses waits
-     * for the swap to be confirmed. With auto-confirm it resumes by itself, after
-     * a short countdown, once every slot matches.
+     * until the spools are confirmed (not when every slot already matches, unless
+     * set to), and at each of the print's own pauses waits for the swap to be
+     * confirmed. With auto-confirm it resumes by itself, after a short countdown,
+     * once every slot matches.
+     *
+     * The AMS does not read a spool's tag while the printer is paused, so a swapped
+     * slot goes on showing the old spool. A slot whose feeder sensor sees the spool
+     * pulled out and filament fed back in during a pause counts as swapped, and so
+     * does every slot to swap when someone confirms the pause.
      */
     class AmsGate
     {
         public const int AutoSeconds = 10;
         readonly Dictionary<string, GateState> states = new Dictionary<string, GateState>();
 
-        public GateState Update(PrinterView v, Settings settings, Func<string, bool> send)
+        public GateState StateFor(PrinterView v)
         {
             GateState st;
-            if (!states.TryGetValue(v.Id, out st) || st.Job != v.File)
+            if (!states.TryGetValue(v.Id, out st) || st.Job != v.File || st.Run != v.Run)
             {
                 st = new GateState();
                 st.Job = v.File;
+                st.Run = v.Run;
                 states[v.Id] = st;
             }
+            return st;
+        }
+
+        /** Follows the feeder sensors through a swap pause, marking slots pulled out and refilled. */
+        static void FollowSwaps(PrinterView v, GateState st, Settings settings, Func<int, int, bool> readTag)
+        {
+            Dictionary<int, AmsTrayView> trays = new Dictionary<int, AmsTrayView>();
+            foreach (AmsUnitView unit in v.Ams) foreach (AmsTrayView tray in unit.Trays) trays[tray.Slot] = tray;
+            // A mark ends once the printer reports something other than the old spool (it read the new tag).
+            List<int> gone = new List<int>();
+            foreach (KeyValuePair<int, SwapMark> mark in st.Marks)
+            {
+                AmsTrayView tray;
+                if (!trays.TryGetValue(mark.Key, out tray) || tray.Empty || tray.Colour != mark.Value.StaleColour || tray.Idx != mark.Value.StaleIdx)
+                    gone.Add(mark.Key);
+            }
+            foreach (int slot in gone) st.Marks.Remove(slot);
+
+            SwapPause here = PauseCodes.SwapAt(v);
+            if (here == null) return;
+            foreach (KeyValuePair<int, SpoolWant> swap in AmsCheck.SwapsAt(v.Sheet, here.Number))
+            {
+                AmsTrayView tray;
+                if (!trays.TryGetValue(swap.Key, out tray) || tray.Present < 0) continue;
+                if (tray.Present == 0)
+                {
+                    st.SeenOut[swap.Key] = here.Number;
+                    st.Marks.Remove(swap.Key);
+                    continue;
+                }
+                int pause;
+                if (!st.SeenOut.TryGetValue(swap.Key, out pause) || pause != here.Number || tray.Empty) continue;
+                if (!st.Marks.ContainsKey(swap.Key) && !AmsCheck.SameSpoolColour(swap.Value.Colour, tray.Colour))
+                {
+                    SwapMark mark = new SwapMark();
+                    mark.Want = swap.Value;
+                    mark.StaleColour = tray.Colour;
+                    mark.StaleIdx = tray.Idx;
+                    mark.How = "seen";
+                    st.Marks[swap.Key] = mark;
+                }
+                // Asking the AMS to read the new spool's tag, once per slot and pause, when set to.
+                string asked = here.Number + ":" + swap.Key;
+                if (settings.ReadTagsAfterSwap && HelperBuild.CanControl && !st.TagAsked.Contains(asked))
+                {
+                    st.TagAsked.Add(asked);
+                    readTag(tray.Unit, tray.Tray);
+                }
+            }
+        }
+
+        public GateState Update(PrinterView v, Settings settings, Func<string, bool> send, Func<int, int, bool> readTag)
+        {
+            GateState st = StateFor(v);
             st.Phase = "";
             st.Waiting = false;
             st.Holding = false;
@@ -1989,10 +2408,15 @@ namespace HueJob
             if (paused && st.ResumeWhenPaused && v.Layer <= 1)
             {
                 st.ResumeWhenPaused = false;
-                if (send("resume")) st.ResumeSentAt = DateTime.UtcNow;
+                if (send("resume"))
+                {
+                    st.ResumeSentAt = DateTime.UtcNow;
+                    st.ResumeLayer = v.Layer;
+                }
             }
             if (!settings.CheckAms || v.Sheet == null) return st;
-            AmsCheckResult check = AmsCheck.Run(v.Sheet, v.Ams, v.State, v.Layer);
+            FollowSwaps(v, st, settings, readTag);
+            AmsCheckResult check = AmsCheck.Run(v, st.Marks);
             st.Check = check;
             if (check == null) return st;
             st.Ok = check.Ok;
@@ -2003,11 +2427,13 @@ namespace HueJob
                 st.Phase = "start";
                 st.Waiting = paused;
                 st.Holding = (settings.PauseAtStart && HelperBuild.CanControl) || !check.Ok;
-                if (check.Ok && settings.AutoConfirm && HelperBuild.CanControl && !paused && !st.PausedByUs)
+                bool goOn = settings.AutoConfirm || settings.SkipMatchingStart;
+                if (check.Ok && goOn && !paused && !st.PausedByUs)
                 {
                     // Everything matches before the printer has stopped: nothing to hold it for.
                     st.StartDone = true;
                     st.Holding = false;
+                    st.Phase = "";
                     return st;
                 }
                 if (settings.PauseAtStart && HelperBuild.CanControl && !paused && st.PauseTries < 4 && (now - st.PauseSentAt).TotalSeconds > 20)
@@ -2044,7 +2470,7 @@ namespace HueJob
                     st.AutoAt = now.AddSeconds(AutoSeconds);
                 }
                 st.AutoIn = Math.Max(0, (int)Math.Ceiling((st.AutoAt - now).TotalSeconds));
-                if (now >= st.AutoAt) Resume(st, send);
+                if (now >= st.AutoAt) Resume(st, v.Layer, send);
             }
             else if (!check.Ok)
             {
@@ -2053,23 +2479,48 @@ namespace HueJob
             return st;
         }
 
-        void Resume(GateState st, Func<string, bool> send)
+        void Resume(GateState st, int layer, Func<string, bool> send)
         {
-            if (send("resume")) st.ResumeSentAt = DateTime.UtcNow;
+            if (send("resume"))
+            {
+                st.ResumeSentAt = DateTime.UtcNow;
+                st.ResumeLayer = layer;
+            }
             if (st.Phase == "start") st.StartDone = true;
             st.AutoKey = "";
             st.AutoIn = -1;
         }
 
-        /** Someone confirmed the spools: resume, or let the print go on if it has not stopped yet. */
+        /**
+         * Someone confirmed the spools: resume, or let the print go on if it has not
+         * stopped yet. At a swap pause every slot to swap counts as swapped from then on,
+         * since the printer will not read the new tags.
+         */
         public void Confirm(PrinterView v, Func<string, bool> send)
         {
-            GateState st;
-            if (!states.TryGetValue(v.Id, out st)) st = new GateState();
+            GateState st = StateFor(v);
             if (v.State == "PAUSE")
             {
+                SwapPause here = PauseCodes.SwapAt(v);
+                if (here != null)
+                {
+                    Dictionary<int, AmsTrayView> trays = new Dictionary<int, AmsTrayView>();
+                    foreach (AmsUnitView unit in v.Ams) foreach (AmsTrayView tray in unit.Trays) trays[tray.Slot] = tray;
+                    foreach (KeyValuePair<int, SpoolWant> swap in AmsCheck.SwapsAt(v.Sheet, here.Number))
+                    {
+                        AmsTrayView tray;
+                        if (st.Marks.ContainsKey(swap.Key) || !trays.TryGetValue(swap.Key, out tray) || tray.Empty) continue;
+                        if (AmsCheck.SameSpoolColour(swap.Value.Colour, tray.Colour)) continue;
+                        SwapMark mark = new SwapMark();
+                        mark.Want = swap.Value;
+                        mark.StaleColour = tray.Colour;
+                        mark.StaleIdx = tray.Idx;
+                        mark.How = "confirmed";
+                        st.Marks[swap.Key] = mark;
+                    }
+                }
                 st.Phase = v.Layer <= 1 && !st.StartDone ? "start" : "pause";
-                Resume(st, send);
+                Resume(st, v.Layer, send);
             }
             else if (!st.StartDone)
             {
@@ -2082,14 +2533,32 @@ namespace HueJob
         /** What HueJob is told, for its Printer panel. */
         public static Dictionary<string, object> Snapshot(GateState st)
         {
-            if (st == null || (st.Phase != "start" && st.Phase != "pause")) return null;
+            if (st == null) return null;
             Dictionary<string, object> gate = new Dictionary<string, object>();
-            gate["phase"] = st.Phase;
-            gate["pause"] = st.Pause;
-            gate["waiting"] = st.Waiting;
-            gate["ok"] = st.Ok;
-            gate["autoResumeIn"] = st.AutoIn >= 0 ? (object)st.AutoIn : null;
-            return gate;
+            if (st.Phase == "start" || st.Phase == "pause")
+            {
+                gate["phase"] = st.Phase;
+                gate["pause"] = st.Pause;
+                gate["waiting"] = st.Waiting;
+                gate["ok"] = st.Ok;
+                gate["autoResumeIn"] = st.AutoIn >= 0 ? (object)st.AutoIn : null;
+            }
+            // Slots counted as swapped though the printer still reports the old spool.
+            if (st.Marks.Count > 0)
+            {
+                List<object> swapped = new List<object>();
+                foreach (KeyValuePair<int, SwapMark> mark in st.Marks)
+                {
+                    Dictionary<string, object> m = new Dictionary<string, object>();
+                    m["slot"] = mark.Key;
+                    m["colour"] = mark.Value.Want.Colour;
+                    m["name"] = mark.Value.Want.Name;
+                    m["how"] = mark.Value.How;
+                    swapped.Add(m);
+                }
+                gate["swapped"] = swapped;
+            }
+            return gate.Count > 0 ? gate : null;
         }
     }
 
@@ -2100,28 +2569,6 @@ namespace HueJob
         readonly HashSet<string> finished = new HashSet<string>();
         readonly HashSet<string> acknowledged = new HashSet<string>();
         public Alert Current;
-
-        static string Reason(int stage)
-        {
-            switch (stage)
-            {
-                // The same words as the Printer panel (pauseReason in printWatch.ts).
-                case 5: return "a pause in the print file";
-                case 6: return "the filament ran out";
-                case 16: return "paused from the printer or the app";
-                case 17: return "the front cover fell off";
-                case 20: return "a nozzle temperature problem";
-                case 21: return "a bed temperature problem";
-                case 23: return "the toolhead lost steps";
-                case 26: return "the AMS was lost";
-                case 27: return "the heatbreak fan is too slow";
-                case 30: return "a pause in the print file";
-                case 32: return "filament wrapped round the nozzle";
-                case 34: return "a problem with the first layer";
-                case 35: return "a clogged nozzle";
-                default: return null;
-            }
-        }
 
         /** Updates from the printers; true when the alarm to show is a different one. */
         public bool Update(List<PrinterView> printers, Dictionary<string, GateState> gates)
@@ -2139,18 +2586,28 @@ namespace HueJob
                 string key = null;
                 if (p.State == "FINISH")
                 {
-                    key = p.Id + ":FINISH:" + p.File;
+                    key = p.Id + ":FINISH:" + p.File + ":" + p.Run;
                     // Only a finish seen happening: starting next to a finished printer stays quiet.
                     if (before != null && before != "FINISH" && before != "IDLE") finished.Add(key);
                     if (!finished.Contains(key)) key = null;
                 }
                 else if (gate != null && gate.Phase == "start" && gate.Holding)
                 {
-                    key = p.Id + ":START:" + p.File;
+                    key = p.Id + ":START:" + p.File + ":" + p.Run;
+                }
+                else if (p.State == "PAUSE" && gate != null && gate.ResumeLayer == p.Layer && (DateTime.UtcNow - gate.ResumeSentAt).TotalSeconds < 30)
+                {
+                    // Resumed from here a moment ago at this layer: the printer has not caught up yet.
+                    continue;
+                }
+                else if (p.State == "FAILED" && PauseCodes.IsCancel(p.Error))
+                {
+                    // Stopped on purpose: nothing to sound for.
+                    continue;
                 }
                 else if (p.State == "PAUSE" || p.State == "FAILED")
                 {
-                    key = p.Id + ":" + p.State + ":" + p.File + ":" + (p.State == "PAUSE" ? p.Layer.ToString() : "");
+                    key = p.Id + ":" + p.State + ":" + p.File + ":" + p.Run + ":" + (p.State == "PAUSE" ? p.Layer + ":" + p.Error : "");
                 }
                 if (key == null) continue;
                 waiting.Add(key);
@@ -2197,22 +2654,32 @@ namespace HueJob
             {
                 alert.Kind = "alarm";
                 alert.Heading = on + "The print stopped";
-                alert.Text = "The printer reports a failed print.";
+                string failed = PauseCodes.Reason(p.Error, -1, p.Hms);
+                alert.Text = "The printer reports a failed print" + (failed != null ? ": " + failed + "." : ".");
                 alert.Check = null;
             }
             else
             {
                 alert.Kind = "alarm";
                 alert.CanResume = HelperBuild.CanControl;
-                SwapPause pause = p.Sheet != null ? p.Sheet.PauseAt(p.Layer) : null;
-                string why = Reason(p.Stage);
+                SwapPause pause = PauseCodes.SwapAt(p);
+                string why = PauseCodes.Reason(p.Error, p.Stage, p.Hms);
                 alert.Heading = on + (pause != null ? "Swap now: pause " + pause.Number + ", layer " + pause.Layer : "The printer paused");
-                alert.Text = pause != null
-                    ? SpoolNames.Plain(string.Join("\n", pause.Lines.ToArray()))
-                    : p.Sheet == null
+                if (pause != null)
+                {
+                    alert.Text = SpoolNames.Plain(string.Join("\n", pause.Lines.ToArray()));
+                    alert.Text += "\n\nThe AMS does not read tags while paused: a slot counts as swapped once its spool is pulled out and filament fed back in, or when you confirm.";
+                }
+                else
+                {
+                    // Not one of the print's swaps: a problem, or a pause from the printer.
+                    alert.Check = null;
+                    alert.Text = p.Sheet == null
                         ? "No swap sheet for this print." + (p.SheetError.Length > 0 ? "\n" + p.SheetError : "")
-                        : "No swap notes match this layer.";
-                if (why != null) alert.Text += "\n\nThe printer says: " + why + ".";
+                        : "This is not one of the print's swaps.";
+                }
+                if (why != null && !(pause != null && why == "a pause in the print file")) alert.Text += "\n\nThe printer says: " + why + ".";
+                if (why != null && why.Contains("code ")) alert.Text += "\n" + PauseCodes.WikiUrl;
                 if (!HelperBuild.CanControl) alert.Text += "\n\nResume on the printer or in Bambu Handy once every slot shows OK.";
             }
             return alert;
@@ -2261,8 +2728,10 @@ namespace HueJob
                 Theme.Swatch(g, new Rectangle(70, y + 6, 18, 18), row.Want.Colour);
                 TextRenderer.DrawText(g, row.Want.Name, Theme.Small, new Rectangle(94, y, half - 30, RowHeight), Theme.Fg,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                string have = AmsCheck.TrayLabel(row.Have);
-                Theme.Swatch(g, new Rectangle(70 + half, y + 6, 18, 18), row.Have != null && !row.Have.Empty ? row.Have.Colour : "");
+                bool pulled = row.Have != null && row.Have.Present == 0;
+                string have = pulled ? "no filament in" : row.Swapped ? row.Want.Name + " (swapped, tag not read)" : AmsCheck.TrayLabel(row.Have);
+                string haveColour = pulled || row.Have == null || row.Have.Empty ? "" : row.Swapped ? row.Want.Colour : row.Have.Colour;
+                Theme.Swatch(g, new Rectangle(70 + half, y + 6, 18, 18), haveColour);
                 TextRenderer.DrawText(g, have, Theme.Small, new Rectangle(94 + half, y, half - 40, RowHeight), Theme.Fg,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 TextRenderer.DrawText(g, row.Ok ? "OK" : "NO", Theme.MonoBold, new Rectangle(Width - 36, y, 30, RowHeight),
@@ -2322,11 +2791,13 @@ namespace HueJob
             note.Text = alert.Check == null ? ""
                 : alert.AutoIn >= 0 ? "Every slot matches: resuming by itself in " + alert.AutoIn + " s."
                 : ok ? "Every slot matches the print."
+                : alert.CanResume && alert.Check.Phase == "pause" ? "A slot does not match yet. Pull its spool out and feed the new one in, or press Swapped, resume."
                 : alert.CanResume ? "A slot does not match the print. Swap it, or resume anyway."
                 : "A slot does not match the print. Swap it, or pause the print on the printer to get time.";
             note.ForeColor = ok ? Theme.Ok : Theme.Bad;
             resume.Visible = alert.CanResume;
-            resume.Text = ok ? "Confirm and resume" : "Resume anyway";
+            bool swapPause = alert.Check != null && alert.Check.Phase == "pause";
+            resume.Text = alert.Check == null ? "Resume" : ok ? "Confirm and resume" : swapPause ? "Swapped, resume" : "Resume anyway";
             Theme.Flat(resume, ok);
             stop.Text = alert.Kind == "finish" ? "OK, stop the sound" : alert.CanResume ? "Stop the alarm only" : "Done, stop the alarm";
             Arrange();
@@ -2406,7 +2877,8 @@ namespace HueJob
             bool paused = v != null && v.Connected && v.State == "PAUSE";
             Resume.Visible = paused && HelperBuild.CanControl;
             bool ok = g == null || g.Check == null || g.Check.Ok;
-            Resume.Text = ok ? "Confirm and resume" : "Resume anyway";
+            bool checking = g != null && (g.Phase == "start" || g.Phase == "pause");
+            Resume.Text = !checking ? "Resume" : ok ? "Confirm and resume" : g.Phase == "pause" ? "Swapped, resume" : "Resume anyway";
             Theme.Flat(Resume, ok);
             Fit();
             Invalidate();
@@ -2496,6 +2968,12 @@ namespace HueJob
                         g.FillRectangle(fill, Pad, y, (int)(w * Math.Min(1.0, view.Layer / (double)view.TotalLayers)), 6);
                 }
                 y += 12;
+                // The print's colours from the bed up, under the progress: what has printed and what is to come.
+                if (view.Bands.Count > 0)
+                {
+                    if (g != null) DrawBands(g, new Rectangle(Pad, y, w, 14));
+                    y += 20;
+                }
             }
             if (view != null && view.Connected && view.File.Length > 0) y += Theme.Text(g, view.File, Theme.Small, Theme.Dim, Pad, y, w) + 4;
 
@@ -2517,13 +2995,21 @@ namespace HueJob
                         {
                             SlotRow row;
                             bool known = verdict.TryGetValue(tray.Slot, out row);
+                            bool pulled = tray.Present == 0;
+                            bool swapped = known && row.Swapped && !pulled;
                             using (SolidBrush back = new SolidBrush(Theme.Raised)) g.FillRectangle(back, tile);
                             using (Pen border = new Pen(known ? (row.Ok ? Theme.Ok : Theme.Bad) : Theme.Line)) g.DrawRectangle(border, tile);
-                            Theme.Swatch(g, new Rectangle(tile.X + 8, tile.Y + 8, 26, 26), tray.Empty ? "" : tray.Colour);
+                            Theme.Swatch(g, new Rectangle(tile.X + 8, tile.Y + 8, 26, 26), pulled || tray.Empty ? "" : swapped ? row.Want.Colour : tray.Colour);
                             TextRenderer.DrawText(g, "SLOT " + tray.Slot, Theme.SmallBold, new Point(tile.X + 42, tile.Y + 7), Theme.Fg);
                             string line = "empty", colourName = "";
                             bool near = false;
-                            if (!tray.Empty) SpoolNames.Name(tray, out line, out colourName, out near);
+                            if (pulled) line = "no filament in";
+                            else if (swapped)
+                            {
+                                line = "swapped";
+                                colourName = row.Want.Name;
+                            }
+                            else if (!tray.Empty) SpoolNames.Name(tray, out line, out colourName, out near);
                             TextRenderer.DrawText(g, line, Theme.Small, new Rectangle(tile.X + 42, tile.Y + 22, tileW - 46, 14), Theme.Dim,
                                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                             TextRenderer.DrawText(g, (near ? "~" : "") + colourName, Theme.SmallBold, new Rectangle(tile.X + 8, tile.Y + 38, tileW - 12, 14),
@@ -2546,10 +3032,27 @@ namespace HueJob
                 y += Theme.Text(g, when + ": " + (check.Ok ? "the AMS matches the print." : "the AMS does not match the print."),
                     Theme.MonoBold, check.Ok ? Theme.Ok : Theme.Bad, Pad, y, w) + 2;
                 foreach (SlotRow row in check.Rows)
+                {
                     if (!row.Ok) y += Theme.Text(g, "Slot " + row.Want.Slot + " wants " + row.Want.Name + ": " + row.Problem, Theme.Mono, Theme.Bad, Pad, y, w) + 2;
+                    else if (row.Swapped) y += Theme.Text(g, "Slot " + row.Want.Slot + ": swapped to " + row.Want.Name + " (the printer still shows the old spool until it reads the tag)", Theme.Mono, Theme.Dim, Pad, y, w) + 2;
+                }
                 if (gate.AutoIn >= 0) y += Theme.Text(g, "Resuming by itself in " + gate.AutoIn + " s.", Theme.Mono, Theme.Ok, Pad, y, w) + 2;
                 if (!HelperBuild.CanControl && view != null && view.State == "PAUSE")
                     y += Theme.Text(g, "Resume on the printer or in Bambu Handy once every slot shows OK.", Theme.Mono, Theme.Dim, Pad, y, w) + 2;
+            }
+
+            // Every pause, pinned: done, now, next and later, with rough times.
+            List<KeyValuePair<string, string>> timeline = Timeline();
+            if (timeline.Count > 0)
+            {
+                y += 10;
+                y += Theme.Text(g, "PAUSES", Theme.SmallBold, Theme.Dim, Pad, y, w) + 2;
+                foreach (KeyValuePair<string, string> row in timeline)
+                {
+                    string mark = row.Key == "done" ? "✓ " : row.Key == "now" ? "▶ " : row.Key == "next" ? "→ " : "  ";
+                    Color c = row.Key == "done" ? Theme.Dim : row.Key == "now" ? Theme.Warn : row.Key == "next" ? Theme.Accent : Theme.Fg;
+                    y += Theme.Text(g, mark + row.Value, row.Key == "now" || row.Key == "next" ? Theme.MonoBold : Theme.Mono, c, Pad, y, w) + 2;
+                }
             }
 
             // What to swap: now, or at the next pause.
@@ -2566,6 +3069,36 @@ namespace HueJob
                 y += Resume.Height;
             }
             return y + 16;
+        }
+
+        /** The colour bands as a strip, each as wide as its layers, printed ones dimmed, with a mark at the layer now. */
+        void DrawBands(Graphics g, Rectangle area)
+        {
+            int total = Math.Max(view.TotalLayers, view.Bands[view.Bands.Count - 1].LastLayer);
+            if (total <= 0) return;
+            foreach (ColourBand band in view.Bands)
+            {
+                int x0 = area.X + (int)Math.Round(area.Width * (band.FirstLayer - 1) / (double)total);
+                int x1 = area.X + (int)Math.Round(area.Width * band.LastLayer / (double)total);
+                Rectangle part = new Rectangle(x0, area.Y, Math.Max(1, x1 - x0), area.Height);
+                Color colour = band.Colour.Length == 7 ? ColorTranslator.FromHtml(band.Colour) : Theme.Line;
+                using (SolidBrush brush = new SolidBrush(colour)) g.FillRectangle(brush, part);
+                // Printed layers are dimmed.
+                if (view.Layer >= band.LastLayer)
+                    using (SolidBrush shade = new SolidBrush(Color.FromArgb(150, Theme.Panel))) g.FillRectangle(shade, part);
+                else if (view.Layer >= band.FirstLayer)
+                {
+                    int done = area.X + (int)Math.Round(area.Width * view.Layer / (double)total);
+                    using (SolidBrush shade = new SolidBrush(Color.FromArgb(150, Theme.Panel))) g.FillRectangle(shade, x0, area.Y, Math.Max(0, done - x0), area.Height);
+                }
+                using (Pen edge = new Pen(Theme.Line)) g.DrawRectangle(edge, part.X, part.Y, part.Width - 1, part.Height - 1);
+            }
+            // Where the print is now.
+            if (view.Layer > 0)
+            {
+                int at = area.X + (int)Math.Round(area.Width * Math.Min(1.0, view.Layer / (double)total));
+                using (Pen now = new Pen(Theme.Fg, 2)) g.DrawLine(now, at, area.Y - 3, at, area.Bottom + 2);
+            }
         }
 
         /** Lines about swapping, each marked true when it is a heading. */
@@ -2585,13 +3118,15 @@ namespace HueJob
             if (view.SheetSource.Length > 0) lines.Add(new KeyValuePair<string, bool>(view.SheetSource, false));
             if (view.State == "PAUSE")
             {
-                SwapPause now = view.Sheet.PauseAt(view.Layer);
+                SwapPause now = PauseCodes.SwapAt(view);
                 if (now != null)
                 {
                     lines.Add(new KeyValuePair<string, bool>("Swap now, pause " + now.Number + " at layer " + now.Layer + ":", true));
                     foreach (string line in now.Lines) lines.Add(new KeyValuePair<string, bool>(SpoolNames.Plain(line), false));
                     return lines;
                 }
+                string why = PauseCodes.Reason(view.Error, view.Stage, view.Hms);
+                lines.Add(new KeyValuePair<string, bool>("Paused, not for a swap" + (why != null ? ": " + why : "") + ".", true));
             }
             if (view.State == "PREPARE" || view.Layer <= 1)
             {
@@ -2599,17 +3134,49 @@ namespace HueJob
                 foreach (string line in view.Sheet.Load) lines.Add(new KeyValuePair<string, bool>(SpoolNames.Plain(line), false));
             }
             SwapPause next = view.Sheet.NextPause(Math.Max(0, view.Layer));
-            if (next == null)
-            {
-                lines.Add(new KeyValuePair<string, bool>("No more pauses in this print.", true));
-                return lines;
-            }
-            string when = "";
-            if (view.State == "RUNNING" && view.RemainingMin >= 0 && view.TotalLayers > view.Layer && view.Layer >= 0)
-                when = ", in about " + Duration((int)Math.Round((double)view.RemainingMin * (next.Layer - view.Layer) / (view.TotalLayers - view.Layer)));
-            lines.Add(new KeyValuePair<string, bool>("Next pause " + next.Number + ": layer " + next.Layer + when, true));
+            if (next == null) return lines;
+            lines.Add(new KeyValuePair<string, bool>("At pause " + next.Number + ", swap:", true));
             foreach (string line in next.Lines) lines.Add(new KeyValuePair<string, bool>(SpoolNames.Plain(line), false));
             return lines;
+        }
+
+        /** Rough minutes until a layer: the printer's time left, shared evenly over the layers left. */
+        int MinutesUntil(int layer)
+        {
+            if (view.RemainingMin < 0 || view.TotalLayers <= view.Layer || view.Layer < 0) return -1;
+            return Math.Max(0, (int)Math.Round((double)view.RemainingMin * (layer - view.Layer) / (view.TotalLayers - view.Layer)));
+        }
+
+        string When(int minutes)
+        {
+            if (minutes < 0) return "";
+            if (view.State == "PAUSE") return "about " + Duration(minutes) + " after resuming";
+            return "in about " + Duration(minutes) + " (" + DateTime.Now.AddMinutes(minutes).ToString("HH:mm") + ")";
+        }
+
+        /** Every pause in the print, then the finish: "done", "now", "next" or "later" with its text. */
+        public List<KeyValuePair<string, string>> Timeline()
+        {
+            List<KeyValuePair<string, string>> rows = new List<KeyValuePair<string, string>>();
+            if (view == null || !view.Connected || view.Sheet == null || view.Sheet.Pauses.Count == 0) return rows;
+            if (view.State != "RUNNING" && view.State != "PAUSE" && view.State != "PREPARE") return rows;
+            SwapPause here = PauseCodes.SwapAt(view);
+            bool nextShown = false;
+            foreach (SwapPause pause in view.Sheet.Pauses)
+            {
+                string text = "Pause " + pause.Number + "  ·  layer " + pause.Layer;
+                if (here != null && pause.Number == here.Number) rows.Add(new KeyValuePair<string, string>("now", text + "  ·  now"));
+                else if (pause.Layer <= view.Layer) rows.Add(new KeyValuePair<string, string>("done", text + "  ·  done"));
+                else
+                {
+                    string when = When(MinutesUntil(pause.Layer));
+                    rows.Add(new KeyValuePair<string, string>(nextShown ? "later" : "next", text + (when.Length > 0 ? "  ·  " + when : "")));
+                    nextShown = true;
+                }
+            }
+            string finish = view.TotalLayers > 0 ? When(MinutesUntil(view.TotalLayers)) : "";
+            rows.Add(new KeyValuePair<string, string>("later", "Finish" + (finish.Length > 0 ? "  ·  " + finish : "")));
+            return rows;
         }
     }
 
@@ -2959,6 +3526,8 @@ namespace HueJob
         readonly ToggleSwitch checkAms = new ToggleSwitch();
         readonly ToggleSwitch pauseAtStart = new ToggleSwitch();
         readonly ToggleSwitch autoConfirm = new ToggleSwitch();
+        readonly ToggleSwitch skipMatchingStart = new ToggleSwitch();
+        readonly ToggleSwitch readTags = new ToggleSwitch();
         readonly ToggleSwitch localOnly = new ToggleSwitch();
         readonly ToggleSwitch startWithWindows = new ToggleSwitch();
         bool loadingChoices;
@@ -3183,8 +3752,12 @@ namespace HueJob
             {
                 pauseAtStart.Text = "Pause before the first layer until the spools are confirmed";
                 y = Toggle(pauseAtStart, settings.PauseAtStart, x, y + 6, w, delegate { settings.PauseAtStart = pauseAtStart.Checked; Save(); });
+                skipMatchingStart.Text = "Skip that pause when every slot already matches";
+                y = Toggle(skipMatchingStart, settings.SkipMatchingStart, x, y + 6, w, delegate { settings.SkipMatchingStart = skipMatchingStart.Checked; Save(); });
                 autoConfirm.Text = "Resume by itself (after " + AmsGate.AutoSeconds + " s) when every slot matches";
                 y = Toggle(autoConfirm, settings.AutoConfirm, x, y + 6, w, delegate { settings.AutoConfirm = autoConfirm.Checked; Save(); });
+                readTags.Text = "At a swap, ask the AMS to read the new spool's tag (to try)";
+                y = Toggle(readTags, settings.ReadTagsAfterSwap, x, y + 6, w, delegate { settings.ReadTagsAfterSwap = readTags.Checked; Save(); });
             }
             else
             {
@@ -3193,7 +3766,7 @@ namespace HueJob
                 listen.Height = Theme.Text(null, listen.Text, listen.Font, Color.Empty, 0, 0, w) + 4;
                 y = listen.Bottom;
             }
-            Label how = SideLabel("Bambu spools are read from their tags. Other spools match by the colour set for the slot on the printer.", x, y + 6, w);
+            Label how = SideLabel("Bambu spools are read from their tags. Other spools match by the colour set for the slot on the printer. The AMS does not read tags while paused: a slot counts as swapped once its spool is pulled out and filament fed back in, or when you confirm.", x, y + 6, w);
             how.Font = Theme.Small;
             how.Height = Theme.Text(null, how.Text, how.Font, Color.Empty, 0, 0, w) + 4;
             y = how.Bottom + 12;
@@ -3207,6 +3780,20 @@ namespace HueJob
             });
             startWithWindows.Text = "Start with Windows, in the tray";
             y = Toggle(startWithWindows, settings.StartWithWindows, x, y + 6, w, delegate { SetStartWithWindows(startWithWindows.Checked); });
+            Button log = Theme.MakeButton("Pause log…", false);
+            log.SetBounds(x, y + 8, w, 30);
+            log.Click += delegate
+            {
+                try
+                {
+                    if (!File.Exists(PauseCodes.LogPath)) PauseCodes.Log("# Every pause and failure the helper sees, with the printer's codes.");
+                    System.Diagnostics.Process.Start("notepad.exe", "\"" + PauseCodes.LogPath + "\"");
+                }
+                catch (Exception e) { MessageBox.Show(this, "Could not open it: " + e.Message, Text); }
+            };
+            new ToolTip().SetToolTip(log, "Every pause and failure seen, with the printer's codes, for looking up what a pause was.");
+            side.Controls.Add(log);
+            y = log.Bottom + 4;
             Label spacer = new Label();
             spacer.SetBounds(x, y + 10, 10, 10);
             side.Controls.Add(spacer);
@@ -3433,7 +4020,7 @@ namespace HueJob
             foreach (PrinterView v in views)
             {
                 PrinterLink l = byId[v.Id];
-                GateState gate = amsGate.Update(v, settings, l.Send);
+                GateState gate = amsGate.Update(v, settings, l.Send, l.ReadTag);
                 nextGates[v.Id] = gate;
                 snapshots[v.Id] = AmsGate.Snapshot(gate);
             }
