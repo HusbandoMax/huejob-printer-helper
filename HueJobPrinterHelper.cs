@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.6.2.0")]
-[assembly: AssemblyFileVersion("1.6.2.0")]
+[assembly: AssemblyVersion("1.7.0.0")]
+[assembly: AssemblyFileVersion("1.7.0.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.6.2";
+        public const string Number = "1.7.0";
     }
 
     /**
@@ -253,6 +253,9 @@ namespace HueJob
         public bool? PrintFlowCali { get; set; }
         public bool? PrintLayerInspect { get; set; }
         public string WatchFolder { get; set; }
+        public bool? ShowFiles { get; set; }
+        public string FilesFolder { get; set; }
+        public string BambuStudio { get; set; }
         public bool OfferTestBuilds { get; set; }
         public string SkippedVersion { get; set; }
     }
@@ -319,6 +322,12 @@ namespace HueJob
         public bool PrintLevelBed = true, PrintTimelapse, PrintFlowCali, PrintLayerInspect = true;
         /** A folder watched for sliced files to offer to print; empty when none. */
         public string WatchFolder = "";
+        /** Show the files panel: print files in a folder, newest first. */
+        public bool ShowFiles = true;
+        /** The folder the files panel lists; empty for the watched folder or Downloads. */
+        public string FilesFolder = "";
+        /** Where Bambu Studio is, when it is not where it installs. */
+        public string BambuStudio = "";
         /** Offer test builds (GitHub pre-releases) as updates, not only full releases. */
         public bool OfferTestBuilds;
         /** A version the user chose to skip; not offered again unless they check by hand. */
@@ -351,6 +360,9 @@ namespace HueJob
                 if (saved.PrintFlowCali.HasValue) settings.PrintFlowCali = saved.PrintFlowCali.Value;
                 if (saved.PrintLayerInspect.HasValue) settings.PrintLayerInspect = saved.PrintLayerInspect.Value;
                 settings.WatchFolder = saved.WatchFolder ?? "";
+                if (saved.ShowFiles.HasValue) settings.ShowFiles = saved.ShowFiles.Value;
+                settings.FilesFolder = saved.FilesFolder ?? "";
+                settings.BambuStudio = saved.BambuStudio ?? "";
                 settings.OfferTestBuilds = saved.OfferTestBuilds;
                 settings.SkippedVersion = saved.SkippedVersion ?? "";
                 if (saved.Printers != null)
@@ -397,6 +409,9 @@ namespace HueJob
             saved.PrintFlowCali = PrintFlowCali;
             saved.PrintLayerInspect = PrintLayerInspect;
             saved.WatchFolder = WatchFolder;
+            saved.ShowFiles = ShowFiles;
+            saved.FilesFolder = FilesFolder;
+            saved.BambuStudio = BambuStudio;
             saved.OfferTestBuilds = OfferTestBuilds;
             saved.SkippedVersion = SkippedVersion;
             saved.Printers = new List<SavedPrinter>();
@@ -4307,6 +4322,421 @@ namespace HueJob
         }
     }
 
+
+    /**
+     * The print files in one folder, newest first, with a search box. A sliced file (.gcode.3mf)
+     * prints from here; a project (.3mf) is sliced here by Bambu Studio's command line, one file or
+     * many at once, into a sliced file beside it.
+     */
+    class FilesPanel : Panel
+    {
+        const string DefaultStudio = @"C:\Program Files\Bambu Studio\bambu-studio.exe";
+
+        readonly Func<Settings> settings;
+        readonly Action save;
+        readonly Action<string> print;
+        readonly Label folderText = new Label();
+        readonly TextBox search = new TextBox();
+        readonly ListView list = new ListView();
+        readonly Label status = new Label();
+        readonly Button printButton = Theme.MakeButton("Print", true);
+        readonly Button sliceButton = Theme.MakeButton("Slice", false);
+        readonly System.Windows.Forms.Timer refreshSoon = new System.Windows.Forms.Timer();
+        FileSystemWatcher watch;
+        /** What is happening to each project being sliced, by full path. */
+        readonly Dictionary<string, string> states = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        readonly Queue<string> toSlice = new Queue<string>();
+        bool slicing;
+        /** The last slicing result, shown until the next click in the list. */
+        string said;
+
+        public FilesPanel(Func<Settings> settings, Action save, Action<string> print)
+        {
+            this.settings = settings;
+            this.save = save;
+            this.print = print;
+            Dock = DockStyle.Left;
+            Width = 330;
+            BackColor = Theme.Panel;
+            Padding = new Padding(14, 14, 14, 10);
+            Paint += delegate (object sender, PaintEventArgs e)
+            {
+                using (Pen line = new Pen(Theme.Line)) e.Graphics.DrawLine(line, Width - 1, 0, Width - 1, Height);
+            };
+
+            Label title = new Label();
+            title.Text = "FILES";
+            title.Font = Theme.SmallBold;
+            title.Tag = "keep";
+            title.ForeColor = Theme.Accent;
+            title.Dock = DockStyle.Top;
+            title.Height = 22;
+
+            Panel folderRow = new Panel();
+            folderRow.Dock = DockStyle.Top;
+            folderRow.Height = 30;
+            Button choose = Theme.MakeButton("Folder…", false);
+            choose.Dock = DockStyle.Right;
+            choose.Width = 80;
+            choose.Click += delegate { ChooseFolder(); };
+            folderText.Tag = "dim";
+            folderText.AutoEllipsis = true;
+            folderText.Dock = DockStyle.Fill;
+            folderText.TextAlign = ContentAlignment.MiddleLeft;
+            folderText.Cursor = Cursors.Hand;
+            folderText.Click += delegate { OpenFolder(); };
+            folderRow.Controls.Add(folderText);
+            folderRow.Controls.Add(choose);
+
+            search.Dock = DockStyle.Top;
+            search.Font = Theme.Mono;
+            search.TextChanged += delegate { Fill(); };
+            Label searchHint = new Label();
+            searchHint.Text = "Search";
+            searchHint.Tag = "dim";
+            searchHint.Font = Theme.Small;
+            searchHint.Dock = DockStyle.Top;
+            searchHint.Height = 18;
+            searchHint.TextAlign = ContentAlignment.BottomLeft;
+
+            list.Dock = DockStyle.Fill;
+            list.View = View.Details;
+            list.FullRowSelect = true;
+            list.MultiSelect = true;
+            list.HideSelection = false;
+            // No header row: Windows draws it white whatever the theme.
+            list.HeaderStyle = ColumnHeaderStyle.None;
+            list.BorderStyle = BorderStyle.None;
+            list.BackColor = Theme.Bg;
+            list.ForeColor = Theme.Fg;
+            list.Font = Theme.Small;
+            list.Columns.Add("Name", 160);
+            list.Columns.Add("Changed", 56);
+            list.Columns.Add("", 66);
+            list.SelectedIndexChanged += delegate { ShowButtons(); };
+            list.MouseDown += delegate { said = null; };
+            list.DoubleClick += delegate { Use(); };
+            list.Resize += delegate { list.Columns[0].Width = Math.Max(100, list.ClientSize.Width - 126); };
+            new ToolTip().SetToolTip(list, "Double-click a sliced file to print it, or a project to slice it.");
+
+            Panel buttons = new Panel();
+            buttons.Dock = DockStyle.Bottom;
+            buttons.Height = 38;
+            buttons.Padding = new Padding(0, 6, 0, 0);
+            printButton.Dock = DockStyle.Left;
+            printButton.Width = 140;
+            printButton.Click += delegate { Use(); };
+            sliceButton.Dock = DockStyle.Right;
+            sliceButton.Width = 140;
+            sliceButton.Click += delegate { SliceChosen(); };
+            new ToolTip().SetToolTip(sliceButton, "Slices the chosen projects with Bambu Studio, every plate, each into a .gcode.3mf beside it.");
+            buttons.Controls.Add(printButton);
+            buttons.Controls.Add(sliceButton);
+
+            status.Dock = DockStyle.Bottom;
+            status.Height = 34;
+            status.Tag = "dim";
+            status.Font = Theme.Small;
+            status.TextAlign = ContentAlignment.MiddleLeft;
+
+            Panel gap = new Panel();
+            gap.Dock = DockStyle.Top;
+            gap.Height = 8;
+
+            // Docked in reverse: the list fills what the rest leave.
+            Controls.Add(list);
+            Controls.Add(gap);
+            Controls.Add(search);
+            Controls.Add(searchHint);
+            Controls.Add(folderRow);
+            Controls.Add(title);
+            Controls.Add(status);
+            Controls.Add(buttons);
+
+            refreshSoon.Interval = 800;
+            refreshSoon.Tick += delegate
+            {
+                refreshSoon.Stop();
+                Fill();
+            };
+            StartWatching();
+            Fill();
+            // The window's theme is put on after this panel is built; dim the buttons again then.
+            HandleCreated += delegate { ShowButtons(); };
+        }
+
+        public string Folder
+        {
+            get
+            {
+                Settings s = settings();
+                if (!string.IsNullOrEmpty(s.FilesFolder) && Directory.Exists(s.FilesFolder)) return s.FilesFolder;
+                if (!string.IsNullOrEmpty(s.WatchFolder) && Directory.Exists(s.WatchFolder)) return s.WatchFolder;
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            }
+        }
+
+        void ChooseFolder()
+        {
+            using (FolderBrowserDialog pick = new FolderBrowserDialog())
+            {
+                pick.Description = "The folder to list print files from";
+                pick.SelectedPath = Folder;
+                if (pick.ShowDialog(FindForm()) != DialogResult.OK) return;
+                settings().FilesFolder = pick.SelectedPath;
+            }
+            save();
+            StartWatching();
+            Fill();
+        }
+
+        void OpenFolder()
+        {
+            try { System.Diagnostics.Process.Start("explorer.exe", "\"" + Folder + "\""); } catch { }
+        }
+
+        void StartWatching()
+        {
+            if (watch != null)
+            {
+                watch.EnableRaisingEvents = false;
+                watch.Dispose();
+                watch = null;
+            }
+            // The folder by name; the whole path is in its tooltip.
+            folderText.Text = Path.GetFileName(Folder.TrimEnd(Path.DirectorySeparatorChar)) + " folder";
+            new ToolTip().SetToolTip(folderText, Folder + " (click to open)");
+            try
+            {
+                watch = new FileSystemWatcher(Folder, "*.3mf");
+                watch.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite;
+                FileSystemEventHandler changed = delegate { Later(); };
+                watch.Created += changed;
+                watch.Changed += changed;
+                watch.Deleted += changed;
+                watch.Renamed += delegate { Later(); };
+                watch.EnableRaisingEvents = true;
+            }
+            catch
+            {
+                watch = null;
+            }
+        }
+
+        void Later()
+        {
+            if (IsDisposed) return;
+            try { BeginInvoke(new Action(delegate { refreshSoon.Stop(); refreshSoon.Start(); })); } catch { }
+        }
+
+        static bool IsSliced(string path)
+        {
+            return path.EndsWith(".gcode.3mf", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /** The sliced file a project slices into. */
+        static string SlicedPath(string project)
+        {
+            return Path.Combine(Path.GetDirectoryName(project), Path.GetFileNameWithoutExtension(project) + ".gcode.3mf");
+        }
+
+        static string When(DateTime time)
+        {
+            return time.Date == DateTime.Today ? time.ToString("HH:mm") : time.ToString("d MMM");
+        }
+
+        void Fill()
+        {
+            HashSet<string> chosen = new HashSet<string>(list.SelectedItems.Cast<ListViewItem>().Select(item => (string)item.Tag), StringComparer.OrdinalIgnoreCase);
+            string needle = search.Text.Trim();
+            List<FileInfo> files;
+            try
+            {
+                files = new DirectoryInfo(Folder).GetFiles("*.3mf")
+                    .Where(file => needle.Length == 0 || file.Name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
+                    .OrderByDescending(file => file.LastWriteTime)
+                    .Take(500)
+                    .ToList();
+            }
+            catch
+            {
+                files = new List<FileInfo>();
+            }
+            list.BeginUpdate();
+            list.Items.Clear();
+            foreach (FileInfo file in files)
+            {
+                string state;
+                bool sliced = IsSliced(file.FullName);
+                if (!states.TryGetValue(file.FullName, out state)) state = sliced ? "sliced" : "to slice";
+                ListViewItem item = new ListViewItem(new[] { file.Name, When(file.LastWriteTime), state });
+                item.Tag = file.FullName;
+                item.ToolTipText = file.FullName;
+                item.ForeColor = sliced ? Theme.Fg : Theme.Dim;
+                if (state.StartsWith("failed")) item.ForeColor = Theme.Bad;
+                else if (state == "slicing…" || state == "waiting") item.ForeColor = Theme.Accent;
+                item.Selected = chosen.Contains(file.FullName);
+                list.Items.Add(item);
+            }
+            list.ShowItemToolTips = true;
+            list.EndUpdate();
+            ShowButtons();
+        }
+
+        List<string> Chosen()
+        {
+            return list.SelectedItems.Cast<ListViewItem>().Select(item => (string)item.Tag).ToList();
+        }
+
+        void ShowButtons()
+        {
+            List<string> chosen = Chosen();
+            printButton.Enabled = chosen.Count == 1 && IsSliced(chosen[0]);
+            sliceButton.Enabled = chosen.Any(path => !IsSliced(path));
+            sliceButton.Text = chosen.Count(path => !IsSliced(path)) > 1 ? "Slice " + chosen.Count(path => !IsSliced(path)) : "Slice";
+            // A flat button keeps its colour when it cannot be pressed; dim it instead.
+            foreach (Button button in new[] { printButton, sliceButton })
+            {
+                bool primary = button == printButton;
+                button.BackColor = button.Enabled ? (primary ? Theme.Accent : Theme.Raised) : Theme.Panel;
+                button.ForeColor = button.Enabled ? (primary ? Theme.AccentInk : Theme.Fg) : Theme.Dim;
+            }
+            if (!slicing && toSlice.Count == 0)
+            {
+                status.Text = said ?? (list.Items.Count == 0 ? "No print files here." : list.Items.Count + " files. Newest first.");
+            }
+        }
+
+        /** A double-click or Print: print a sliced file, slice a project. */
+        void Use()
+        {
+            List<string> chosen = Chosen();
+            if (chosen.Count == 1 && IsSliced(chosen[0])) print(chosen[0]);
+            else SliceChosen();
+        }
+
+        void SliceChosen()
+        {
+            List<string> projects = Chosen().Where(path => !IsSliced(path)).ToList();
+            if (projects.Count == 0) return;
+            if (Studio() == null) return;
+            foreach (string project in projects)
+            {
+                string state;
+                if (states.TryGetValue(project, out state) && (state == "waiting" || state == "slicing…")) continue;
+                states[project] = "waiting";
+                toSlice.Enqueue(project);
+            }
+            Fill();
+            SliceNext();
+        }
+
+        /** Bambu Studio, found where it installs or asked for once. */
+        string Studio()
+        {
+            Settings s = settings();
+            if (!string.IsNullOrEmpty(s.BambuStudio) && File.Exists(s.BambuStudio)) return s.BambuStudio;
+            if (File.Exists(DefaultStudio)) return DefaultStudio;
+            using (OpenFileDialog open = new OpenFileDialog())
+            {
+                open.Title = "Where is Bambu Studio (bambu-studio.exe)?";
+                open.Filter = "Bambu Studio|bambu-studio.exe|Programs (*.exe)|*.exe";
+                if (open.ShowDialog(FindForm()) != DialogResult.OK) return null;
+                s.BambuStudio = open.FileName;
+            }
+            save();
+            return s.BambuStudio;
+        }
+
+        void SliceNext()
+        {
+            if (slicing || toSlice.Count == 0) return;
+            string project = toSlice.Dequeue();
+            string studio = Studio();
+            if (studio == null)
+            {
+                states.Remove(project);
+                Fill();
+                return;
+            }
+            slicing = true;
+            states[project] = "slicing…";
+            status.Text = "Slicing " + Path.GetFileName(project) + (toSlice.Count > 0 ? " (" + toSlice.Count + " more after it)" : "");
+            Fill();
+            Thread worker = new Thread(delegate ()
+            {
+                string result = Slice(studio, project);
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        slicing = false;
+                        if (result == null) states.Remove(project);
+                        else states[project] = "failed";
+                        if (result != null)
+                        {
+                            said = Path.GetFileName(project) + ": " + result;
+                            new ToolTip().SetToolTip(status, said);
+                        }
+                        else if (said == null || !said.Contains(": ")) said = "Sliced. The .gcode.3mf files are ready to print.";
+                        Fill();
+                        SliceNext();
+                    }));
+                }
+                catch { }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
+        /** Slices every plate of a project into a .gcode.3mf beside it. Null when it worked, else why not. */
+        static string Slice(string studio, string project)
+        {
+            string work = Path.Combine(Path.GetTempPath(), "HueJobSlice", Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(work);
+                const string output = "sliced.gcode.3mf";
+                System.Diagnostics.ProcessStartInfo start = new System.Diagnostics.ProcessStartInfo(studio,
+                    "--slice 0 --outputdir \"" + work + "\" --export-3mf " + output + " \"" + project + "\"");
+                start.UseShellExecute = false;
+                start.CreateNoWindow = true;
+                start.WorkingDirectory = work;
+                using (System.Diagnostics.Process process = System.Diagnostics.Process.Start(start))
+                {
+                    if (!process.WaitForExit(20 * 60 * 1000))
+                    {
+                        try { process.Kill(); } catch { }
+                        return "Bambu Studio took more than 20 minutes";
+                    }
+                }
+                string made = Path.Combine(work, output);
+                if (!File.Exists(made))
+                {
+                    string why = "Bambu Studio did not slice it";
+                    try
+                    {
+                        string report = File.ReadAllText(Path.Combine(work, "result.json"));
+                        System.Text.RegularExpressions.Match match = System.Text.RegularExpressions.Regex.Match(report, "\"error_string\"\\s*:\\s*\"([^\"]*)\"");
+                        if (match.Success && match.Groups[1].Value.Length > 0) why += ": " + match.Groups[1].Value;
+                    }
+                    catch { }
+                    return why;
+                }
+                File.Copy(made, SlicedPath(project), true);
+                return null;
+            }
+            catch (Exception error)
+            {
+                return error.Message;
+            }
+            finally
+            {
+                try { Directory.Delete(work, true); } catch { }
+            }
+        }
+    }
+
     class MainForm : Form
     {
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -4337,6 +4767,8 @@ namespace HueJob
         readonly ToggleSwitch pauseAtStart = new ToggleSwitch();
         readonly ToggleSwitch autoConfirm = new ToggleSwitch();
         readonly Label watchText = new Label();
+        FilesPanel files;
+        readonly ToggleSwitch showFiles = new ToggleSwitch();
         FileSystemWatcher folderWatch;
         readonly Dictionary<string, DateTime> noticed = new Dictionary<string, DateTime>();
         bool printPromptOpen;
@@ -4397,6 +4829,12 @@ namespace HueJob
             };
             updateTimer.Start();
             Controls.Add(side);
+            if (HelperBuild.CanControl)
+            {
+                files = new FilesPanel(delegate { return settings; }, Save, delegate (string path) { PrintFile(null, path); });
+                files.Visible = settings.ShowFiles;
+                Controls.Add(files);
+            }
             Controls.Add(BuildHeader());
 
             footer.Dock = DockStyle.Bottom;
@@ -4594,6 +5032,13 @@ namespace HueJob
             if (HelperBuild.CanControl)
             {
                 y = Section("SENDING PRINTS", y);
+                showFiles.Text = "Show the files panel: print or slice the files in a folder, newest first";
+                y = Toggle(showFiles, settings.ShowFiles, x, y, w, delegate
+                {
+                    settings.ShowFiles = showFiles.Checked;
+                    if (files != null) files.Visible = showFiles.Checked;
+                    Save();
+                }) + 6;
                 Label sendHow = SideLabel("Drop a sliced file (.gcode.3mf) on a printer, or use Print a file. A watched folder offers each file Bambu Studio exports into it.", x, y, w);
                 sendHow.Font = Theme.Small;
                 sendHow.Height = Theme.Text(null, sendHow.Text, sendHow.Font, Color.Empty, 0, 0, w) + 4;
