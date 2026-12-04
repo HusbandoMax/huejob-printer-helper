@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.6.1.0")]
-[assembly: AssemblyFileVersion("1.6.1.0")]
+[assembly: AssemblyVersion("1.6.2.0")]
+[assembly: AssemblyFileVersion("1.6.2.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.6.1";
+        public const string Number = "1.6.2";
     }
 
     /**
@@ -136,7 +136,7 @@ namespace HueJob
                 if (string.IsNullOrEmpty(url) || !url.StartsWith("https://github.com/HusbandoMax/huejob-printer-helper/", StringComparison.OrdinalIgnoreCase)) continue;
                 best = new Release();
                 best.Version = v.ToString(3);
-                best.Notes = Convert.ToString(Get(r, "body")).TrimStart('﻿').Trim();
+                best.Notes = Convert.ToString(Get(r, "body")).TrimStart((char)0xFEFF).Trim();
                 best.Url = url;
                 best.Page = Convert.ToString(Get(r, "html_url"));
                 best.Test = test;
@@ -246,6 +246,7 @@ namespace HueJob
         public bool? CheckAms { get; set; }
         public bool? PauseAtStart { get; set; }
         public bool? AutoConfirm { get; set; }
+        /** No longer used (the start pause is only for a mismatch); kept so older settings files still read. */
         public bool? SkipMatchingStart { get; set; }
         public bool? PrintLevelBed { get; set; }
         public bool? PrintTimelapse { get; set; }
@@ -314,7 +315,6 @@ namespace HueJob
         /** Resume by itself, after a short countdown, when everything matches. */
         public bool AutoConfirm;
         /** Let the print start without the start pause when every slot already matches. */
-        public bool SkipMatchingStart = true;
         /** The options a print sent from the helper starts with: the last ones used. */
         public bool PrintLevelBed = true, PrintTimelapse, PrintFlowCali, PrintLayerInspect = true;
         /** A folder watched for sliced files to offer to print; empty when none. */
@@ -346,7 +346,6 @@ namespace HueJob
                 if (saved.CheckAms.HasValue) settings.CheckAms = saved.CheckAms.Value;
                 if (saved.PauseAtStart.HasValue) settings.PauseAtStart = saved.PauseAtStart.Value;
                 if (saved.AutoConfirm.HasValue) settings.AutoConfirm = saved.AutoConfirm.Value;
-                if (saved.SkipMatchingStart.HasValue) settings.SkipMatchingStart = saved.SkipMatchingStart.Value;
                 if (saved.PrintLevelBed.HasValue) settings.PrintLevelBed = saved.PrintLevelBed.Value;
                 if (saved.PrintTimelapse.HasValue) settings.PrintTimelapse = saved.PrintTimelapse.Value;
                 if (saved.PrintFlowCali.HasValue) settings.PrintFlowCali = saved.PrintFlowCali.Value;
@@ -393,7 +392,6 @@ namespace HueJob
             saved.CheckAms = CheckAms;
             saved.PauseAtStart = PauseAtStart;
             saved.AutoConfirm = AutoConfirm;
-            saved.SkipMatchingStart = SkipMatchingStart;
             saved.PrintLevelBed = PrintLevelBed;
             saved.PrintTimelapse = PrintTimelapse;
             saved.PrintFlowCali = PrintFlowCali;
@@ -777,6 +775,13 @@ namespace HueJob
                 command["ams_mapping"] = mapping;
                 Dictionary<string, object> body = new Dictionary<string, object>();
                 body["print"] = command;
+                lock (gate)
+                {
+                    // Remembered so the swap check uses this file's own sheet, or knows it has none.
+                    sentTask = task;
+                    sentSheet = choice.Sheet;
+                    sentPath = choice.Path;
+                }
                 Write(Packet(0x30, Concat(Str(requestTopic), Encoding.UTF8.GetBytes(json.Serialize(body)))));
                 PauseCodes.Log(string.Format("{0:yyyy-MM-dd HH:mm:ss}\t{1}\tstarted {2} ({3}), plate {4}, slots {5}", DateTime.Now, Settings.Name,
                     fileName, url, plate, string.Join(",", Array.ConvertAll(mapping, m => m < 0 ? "-" : Convert.ToString(m + 1)))));
@@ -870,6 +875,10 @@ namespace HueJob
             }
         }
 
+        /** The last print this helper sent: its name on the printer, its file's swap sheet (null when none) and its path. */
+        string sentTask, sentPath;
+        List<string> sentSheet;
+
         /** Reads the swap sheet from the print's file once per print, in the background. */
         void MaybeReadJob()
         {
@@ -905,7 +914,23 @@ namespace HueJob
                 List<string> sheet = null;
                 string failure = "";
                 string source = "";
-                try
+                bool sentByUs = false;
+                string sentFrom = "";
+                lock (gate)
+                {
+                    if (sentTask != null && sentTask == task)
+                    {
+                        sentByUs = true;
+                        sentFrom = sentPath;
+                        sheet = sentSheet == null ? null : new List<string>(sentSheet);
+                    }
+                }
+                if (sentByUs)
+                {
+                    if (sheet == null) failure = "This print was not made in HueJob, so it has no swap sheet. The helper sent it from " + sentFrom + ".";
+                    else source = "Read from " + sentFrom + ", which the helper sent.";
+                }
+                else try
                 {
                     string looked;
                     sheet = JobReader.Read(Settings, task, file, out looked);
@@ -918,8 +943,10 @@ namespace HueJob
                     while (inner.InnerException != null) inner = inner.InnerException;
                     failure = inner.Message;
                 }
-                // The notes HueJob kept when the 3MF was downloaded, when the print's file has none.
-                if (sheet == null && SavedNotes != null)
+                // The notes HueJob kept when the 3MF was downloaded, when the print's file has none. Not for
+                // a file this helper sent: it read that file itself, and the last download's notes would
+                // belong to another print and pause this one for nothing.
+                if (sheet == null && !sentByUs && SavedNotes != null)
                 {
                     try
                     {
@@ -1434,7 +1461,7 @@ namespace HueJob
         }
 
         /** The sheet in a print file: a .gcode.3mf, or plain G-code. */
-        static List<string> SheetIn(byte[] bytes)
+        public static List<string> SheetIn(byte[] bytes)
         {
             if (bytes.Length > 1 && bytes[0] == (byte)'P' && bytes[1] == (byte)'K')
             {
@@ -1910,6 +1937,8 @@ namespace HueJob
         public string PrinterModel = "";
         /** The build plate the file was sliced for, as the printer names it ("hot_plate"); "auto" when unknown. */
         public string BedType = "auto";
+        /** The plate the file was sliced for, as Bambu Studio names it ("Textured PEI Plate"). */
+        public string BedName = "";
 
         static string BedTypeOf(string plate)
         {
@@ -1992,7 +2021,7 @@ namespace HueJob
                         if (settings != null && settings.TryGetValue("filament_colour", out colours) && colours is object[])
                             sliced.FilamentCount = ((object[])colours).Length;
                         object bed;
-                        if (settings != null && settings.TryGetValue("curr_bed_type", out bed)) sliced.BedType = BedTypeOf(Convert.ToString(bed));
+                        if (settings != null && settings.TryGetValue("curr_bed_type", out bed)) { sliced.BedName = Convert.ToString(bed); sliced.BedType = BedTypeOf(sliced.BedName); }
                     }
                     catch { }
                 }
@@ -2011,6 +2040,9 @@ namespace HueJob
         public int[] Mapping;
         public bool LevelBed, Timelapse, FlowCali, LayerInspect;
         public string BedType = "auto";
+        /** The file being sent, and the HueJob swap sheet in it (null when it has none). */
+        public string Path = "";
+        public List<string> Sheet;
     }
 
     /**
@@ -2062,6 +2094,16 @@ namespace HueJob
             name.AutoEllipsis = true;
             name.SetBounds(16, 202, 180, 36);
             Controls.Add(name);
+            if (sliced.BedName.Length > 0)
+            {
+                // The printer stops at the start when its plate is not the one the file was sliced for.
+                Label bed = new Label();
+                bed.Text = "Sliced for the " + sliced.BedName + ". Check that plate is on.";
+                bed.ForeColor = Theme.Dim;
+                bed.Font = Theme.Small;
+                bed.SetBounds(16, 240, 180, 44);
+                Controls.Add(bed);
+            }
 
             int x = 212, w = ClientSize.Width - x - 16;
             AddLabel("Printer", x, 16);
@@ -3140,8 +3182,7 @@ namespace HueJob
                 st.Phase = "start";
                 st.Waiting = paused;
                 st.Holding = (settings.PauseAtStart && HelperBuild.CanControl) || !check.Ok;
-                bool goOn = settings.AutoConfirm || settings.SkipMatchingStart;
-                if (check.Ok && goOn && !paused && !st.PausedByUs)
+                if (check.Ok && !paused && !st.PausedByUs)
                 {
                     // Everything matches before the printer has stopped: nothing to hold it for.
                     st.StartDone = true;
@@ -4295,7 +4336,6 @@ namespace HueJob
         readonly ToggleSwitch checkAms = new ToggleSwitch();
         readonly ToggleSwitch pauseAtStart = new ToggleSwitch();
         readonly ToggleSwitch autoConfirm = new ToggleSwitch();
-        readonly ToggleSwitch skipMatchingStart = new ToggleSwitch();
         readonly Label watchText = new Label();
         FileSystemWatcher folderWatch;
         readonly Dictionary<string, DateTime> noticed = new Dictionary<string, DateTime>();
@@ -4534,10 +4574,8 @@ namespace HueJob
             y = Toggle(checkAms, settings.CheckAms, x, y, w, delegate { settings.CheckAms = checkAms.Checked; Save(); });
             if (HelperBuild.CanControl)
             {
-                pauseAtStart.Text = "Pause before the first layer until the spools are confirmed";
+                pauseAtStart.Text = "Pause before the first layer when a slot does not match the swap sheet";
                 y = Toggle(pauseAtStart, settings.PauseAtStart, x, y + 6, w, delegate { settings.PauseAtStart = pauseAtStart.Checked; Save(); });
-                skipMatchingStart.Text = "Skip that pause when every slot already matches";
-                y = Toggle(skipMatchingStart, settings.SkipMatchingStart, x, y + 6, w, delegate { settings.SkipMatchingStart = skipMatchingStart.Checked; Save(); });
                 autoConfirm.Text = "Resume by itself (after " + AmsGate.AutoSeconds + " s) when every slot matches";
                 y = Toggle(autoConfirm, settings.AutoConfirm, x, y + 6, w, delegate { settings.AutoConfirm = autoConfirm.Checked; Save(); });
             }
@@ -5001,6 +5039,8 @@ namespace HueJob
                 printPromptOpen = false;
             }
             Save();
+            choice.Path = path;
+            try { choice.Sheet = JobReader.SheetIn(File.ReadAllBytes(path)); } catch { choice.Sheet = null; }
             SendPrint(choice, path);
         }
 
