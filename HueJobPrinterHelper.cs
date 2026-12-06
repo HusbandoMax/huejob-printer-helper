@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.0.0")]
-[assembly: AssemblyFileVersion("1.7.0.0")]
+[assembly: AssemblyVersion("1.7.1.0")]
+[assembly: AssemblyFileVersion("1.7.1.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.0";
+        public const string Number = "1.7.1";
     }
 
     /**
@@ -894,6 +894,23 @@ namespace HueJob
         string sentTask, sentPath;
         List<string> sentSheet;
 
+        static string Simple(string text)
+        {
+            StringBuilder kept = new StringBuilder();
+            foreach (char c in (text ?? "").ToLowerInvariant()) if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) kept.Append(c);
+            return kept.ToString();
+        }
+
+        /** Whether saved notes are for the print the printer names: the same rule as the Printer panel's. */
+        public static bool SameJob(string notesName, string task)
+        {
+            string a = Simple(System.Text.RegularExpressions.Regex.Replace(notesName ?? "", @"\.(gcode\.)?3mf$|\.gcode$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+            string b = Simple(System.Text.RegularExpressions.Regex.Replace(task ?? "", @"\.(gcode\.)?3mf$|\.gcode$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+            if (a.Length == 0 || b.Length == 0) return true;
+            int head = Math.Min(10, Math.Min(a.Length, b.Length));
+            return a.Substring(0, head) == b.Substring(0, head);
+        }
+
         /** Reads the swap sheet from the print's file once per print, in the background. */
         void MaybeReadJob()
         {
@@ -967,7 +984,8 @@ namespace HueJob
                     {
                         string name;
                         List<string> saved = SavedNotes(Settings.Id, out name);
-                        if (saved != null)
+                        // Only notes named for this print: a print made elsewhere has no pauses or colours.
+                        if (saved != null && SameJob(name, task))
                         {
                             sheet = saved;
                             source = "From the swap notes HueJob kept when " + name + " was downloaded (" + failure.TrimEnd('.') + ").";
