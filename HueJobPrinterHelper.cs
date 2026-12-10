@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.1.0")]
-[assembly: AssemblyFileVersion("1.7.1.0")]
+[assembly: AssemblyVersion("1.7.2.0")]
+[assembly: AssemblyFileVersion("1.7.2.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.1";
+        public const string Number = "1.7.2";
     }
 
     /**
@@ -1436,6 +1436,8 @@ namespace HueJob
         /** The colour bands HueJob writes after the sheet; read with it and split off by the link. */
         public const string BandsStart = "HueJob colour bands:";
         public const string BandsEnd = "End of the HueJob colour bands.";
+        /** Put after the sheet by the helper: the slicer's minutes left at the start of each layer. */
+        public const string LayerMinutesStart = "HueJob layer minutes:";
 
         /**
          * The swap sheet of the print the printer names, or null when no file of it on
@@ -1531,6 +1533,12 @@ namespace HueJob
                     sheet.Add(part.TrimEnd());
                 while (sheet.Count > 0 && sheet[0].Length == 0) sheet.RemoveAt(0);
                 while (sheet.Count > 0 && sheet[sheet.Count - 1].Length == 0) sheet.RemoveAt(sheet.Count - 1);
+                string minutes = LayerMinutes(reader);
+                if (minutes != null)
+                {
+                    sheet.Add(LayerMinutesStart);
+                    sheet.Add(minutes);
+                }
                 int bandsAt = notes.IndexOf(BandsStart), bandsEnd = notes.IndexOf(BandsEnd);
                 if (bandsAt >= 0 && bandsEnd > bandsAt)
                 {
@@ -1541,6 +1549,38 @@ namespace HueJob
                 return sheet;
             }
             return null;
+        }
+
+        /**
+         * The slicer's minutes left at the start of each layer, from the G-code's progress
+         * lines (M73 L marks a layer, M73 P R gives the minutes left), as numbers by layer
+         * with -1 where none was given. Layers of a HueJob print differ a lot in time: the
+         * full-size layers below take minutes each, small raised areas on top seconds.
+         */
+        static string LayerMinutes(StreamReader reader)
+        {
+            List<int> minutes = new List<int>();
+            int pending = -1;
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (!line.StartsWith("M73 ")) continue;
+                if (line.StartsWith("M73 L"))
+                {
+                    int layer;
+                    if (int.TryParse(line.Substring(5).Trim(), out layer) && layer >= 0) pending = layer;
+                    continue;
+                }
+                if (pending < 0) continue;
+                int r = line.IndexOf(" R");
+                int left;
+                if (r < 0 || !int.TryParse(line.Substring(r + 2).Trim(), out left)) continue;
+                while (minutes.Count <= pending) minutes.Add(-1);
+                minutes[pending] = left;
+                pending = -1;
+            }
+            if (minutes.Count < 2) return null;
+            return string.Join(" ", minutes.ConvertAll(delegate (int m) { return m.ToString(); }).ToArray());
         }
 
         static string Unescape(string text)
@@ -2525,6 +2565,8 @@ namespace HueJob
     {
         public List<string> Load = new List<string>();
         public List<SwapPause> Pauses = new List<SwapPause>();
+        /** The slicer's minutes left at the start of each layer, -1 where unknown; null when the file gave none. */
+        public int[] LayerMinutes;
 
         static readonly System.Text.RegularExpressions.Regex Header =
             new System.Text.RegularExpressions.Regex(@"^Pause (\d+) at ([\d.]+) mm \(layer (\d+)\):$");
@@ -2533,9 +2575,20 @@ namespace HueJob
         {
             SwapSheet sheet = new SwapSheet();
             SwapPause current = null;
-            foreach (string raw in lines)
+            for (int i = 0; i < lines.Count; i++)
             {
-                string line = raw.Trim();
+                string line = lines[i].Trim();
+                if (line == JobReader.LayerMinutesStart)
+                {
+                    if (i + 1 < lines.Count)
+                    {
+                        string[] parts = lines[++i].Trim().Split(' ');
+                        sheet.LayerMinutes = new int[parts.Length];
+                        for (int k = 0; k < parts.Length; k++)
+                            if (!int.TryParse(parts[k], out sheet.LayerMinutes[k])) sheet.LayerMinutes[k] = -1;
+                    }
+                    continue;
+                }
                 System.Text.RegularExpressions.Match header = Header.Match(line);
                 if (header.Success)
                 {
@@ -3096,6 +3149,8 @@ namespace HueJob
         public Dictionary<int, SwapMark> Marks = new Dictionary<int, SwapMark>();
         /** Slots seen with no filament during a pause: slot to pause number. */
         public Dictionary<int, int> SeenOut = new Dictionary<int, int>();
+        /** The AMS's word for each slot to swap when a pause was first seen: slot to {pause number, state}. */
+        public Dictionary<int, int[]> StateAtPause = new Dictionary<int, int[]>();
         // Worked out on each update:
         public string Phase = "";
         public int Pause;
@@ -3157,17 +3212,26 @@ namespace HueJob
             {
                 AmsTrayView tray;
                 if (!trays.TryGetValue(swap.Key, out tray) || tray.Present < 0) continue;
-                if (tray.Present == 0)
+                if (tray.Present == 0 || tray.State == 10)
                 {
                     st.SeenOut[swap.Key] = here.Number;
                     st.Marks.Remove(swap.Key);
                     continue;
                 }
-                // A swap shows as the slot emptied and filled again at this pause, or as the AMS calling
-                // the slot's spool new and unread (state 9) while it still reports the old one.
+                // A swap shows as the slot emptied and filled again at this pause, or as the AMS turning
+                // the slot to new and unread (state 9) during this pause while it still reports the old one.
+                // State 9 on its own is no sign: a slot swapped at an earlier pause, or loaded without being
+                // read, stays at 9 for the rest of the print, so it must change to 9 while this pause is on.
+                int[] first;
+                if (!st.StateAtPause.TryGetValue(swap.Key, out first) || first[0] != here.Number)
+                {
+                    first = new int[] { here.Number, tray.State };
+                    st.StateAtPause[swap.Key] = first;
+                }
+                bool turnedNew = tray.State == 9 && first[1] != 9;
                 int pause;
                 bool seenOut = st.SeenOut.TryGetValue(swap.Key, out pause) && pause == here.Number;
-                if (!(seenOut || tray.State == 9) || tray.Empty) continue;
+                if (!(seenOut || turnedNew) || tray.Empty) continue;
                 if (!st.Marks.ContainsKey(swap.Key) && !AmsCheck.SameSpoolColour(swap.Value.Colour, tray.Colour))
                 {
                     SwapMark mark = new SwapMark();
@@ -3983,10 +4047,18 @@ namespace HueJob
             return lines;
         }
 
-        /** Rough minutes until a layer: the printer's time left, shared evenly over the layers left. */
+        /**
+         * Rough minutes until a layer. With the slicer's time left at each layer, the share of
+         * the printer's time left that comes before that layer; without, the printer's time
+         * left shared evenly over the layers left (far off for a print whose top layers are small).
+         */
         int MinutesUntil(int layer)
         {
             if (view.RemainingMin < 0 || view.TotalLayers <= view.Layer || view.Layer < 0) return -1;
+            int[] slicer = view.Sheet == null ? null : view.Sheet.LayerMinutes;
+            int now = Math.Max(1, view.Layer);
+            if (slicer != null && layer < slicer.Length && now < slicer.Length && slicer[now] > 0 && slicer[layer] >= 0 && slicer[layer] <= slicer[now])
+                return Math.Max(0, (int)Math.Round(view.RemainingMin * (1.0 - (double)slicer[layer] / slicer[now])));
             return Math.Max(0, (int)Math.Round((double)view.RemainingMin * (layer - view.Layer) / (view.TotalLayers - view.Layer)));
         }
 
