@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.2.0")]
-[assembly: AssemblyFileVersion("1.7.2.0")]
+[assembly: AssemblyVersion("1.7.3.0")]
+[assembly: AssemblyFileVersion("1.7.3.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.2";
+        public const string Number = "1.7.3";
     }
 
     /**
@@ -474,6 +474,8 @@ namespace HueJob
          * does not read tags while paused), this follows the feeder's sensor.
          */
         long trayExist = -1;
+        /** The AMS's tray_now: the slot being fed, numbered from 0 across units; -1 for none or unknown. */
+        int trayNow = -1;
         long trayReading = -1;
         /** The printer's health messages (HMS), as "0700_8010_0002_0001". */
         List<string> hms = new List<string>();
@@ -616,6 +618,9 @@ namespace HueJob
             long bits;
             if (HexBits(Get(raw as Dictionary<string, object>, "tray_exist_bits"), out bits)) trayExist = bits;
             if (HexBits(Get(raw as Dictionary<string, object>, "tray_reading_bits"), out bits)) trayReading = bits;
+            int now;
+            if (int.TryParse(Convert.ToString(Get(raw as Dictionary<string, object>, "tray_now")), out now))
+                trayNow = now >= 0 && now < 254 ? now : -1;
             object[] units = List(Get(raw as Dictionary<string, object>, "ams"));
             if (units == null) return;
             foreach (object u in units)
@@ -706,6 +711,10 @@ namespace HueJob
                     int bit = unit.Key * 4 + tray.Key;
                     t.Present = trayExist < 0 || bit > 62 ? -1 : (int)((trayExist >> bit) & 1);
                     t.Reading = trayReading > 0 && bit <= 62 && ((trayReading >> bit) & 1) == 1;
+                    int remain;
+                    if (!t.Empty && t.Tagged && int.TryParse(Convert.ToString(Get(tray.Value, "remain")), out remain) && remain >= 0 && remain <= 100)
+                        t.Remain = remain;
+                    t.Loaded = trayNow == bit;
                     int trayState;
                     t.State = int.TryParse(Convert.ToString(Get(tray.Value, "state")), out trayState) ? trayState : -1;
                     view.Trays.Add(t);
@@ -1670,6 +1679,10 @@ namespace HueJob
         public int Present = -1;
         /** The AMS is reading this slot's tag. */
         public bool Reading;
+        /** Percent of filament left on a tagged Bambu spool, as the AMS estimates it; -1 when unknown. */
+        public int Remain = -1;
+        /** The slot the printer is feeding from now (the AMS's tray_now). */
+        public bool Loaded;
     }
 
     class AmsUnitView
@@ -3698,6 +3711,7 @@ namespace HueJob
         public readonly Button Edit = Theme.MakeButton("Edit", false);
         public readonly Button Remove = Theme.MakeButton("Remove", false);
         public readonly Button PrintFile = Theme.MakeButton("Print a file", false);
+        public readonly Button ReadUnread = Theme.MakeButton("Read unread slots", false);
         public readonly Button Resume = Theme.MakeButton("Confirm and resume", true);
         PrinterView view;
         string error = "";
@@ -3707,6 +3721,8 @@ namespace HueJob
         readonly List<KeyValuePair<Rectangle, AmsTrayView>> tiles = new List<KeyValuePair<Rectangle, AmsTrayView>>();
         /** A slot whose tag the user asked the AMS to read. */
         public event Action<AmsTrayView> ReadTagClicked;
+        /** The slots the AMS has filament in but has not read, which the user asked it to read. */
+        public event Action<List<AmsTrayView>> ReadUnreadClicked;
         /** A sliced file dropped on the card, to print on this printer. */
         public event Action<string> FileDropped;
 
@@ -3724,11 +3740,33 @@ namespace HueJob
             Resume.Visible = false;
             PrintFile.Size = new Size(110, 26);
             PrintFile.Visible = HelperBuild.CanControl;
+            ReadUnread.Size = new Size(160, 26);
+            ReadUnread.Visible = false;
+            ReadUnread.Click += delegate
+            {
+                List<AmsTrayView> unread = Unread(view);
+                if (unread.Count > 0 && ReadUnreadClicked != null) ReadUnreadClicked(unread);
+            };
             AllowDrop = HelperBuild.CanControl;
             Controls.Add(Edit);
             Controls.Add(Remove);
             Controls.Add(PrintFile);
+            Controls.Add(ReadUnread);
             Controls.Add(Resume);
+        }
+
+        /**
+         * Slots with filament in them that the AMS shows nothing for: a spool put in while the
+         * printer was paused or busy, or before the AMS was ready, whose tag was never read.
+         */
+        public static List<AmsTrayView> Unread(PrinterView v)
+        {
+            List<AmsTrayView> unread = new List<AmsTrayView>();
+            if (v == null || v.Ams == null) return unread;
+            foreach (AmsUnitView unit in v.Ams)
+                foreach (AmsTrayView tray in unit.Trays)
+                    if (tray.Empty && !tray.Reading && (tray.Present == 1 || (tray.Present < 0 && tray.State == 9))) unread.Add(tray);
+            return unread;
         }
 
         public void Show(PrinterView v, string errorText, GateState g)
@@ -3738,6 +3776,9 @@ namespace HueJob
             gate = g;
             bool paused = v != null && v.Connected && v.State == "PAUSE";
             Resume.Visible = paused && HelperBuild.CanControl;
+            // The AMS is not asked to read tags while it may be feeding a print.
+            bool busy = v != null && (v.State == "RUNNING" || v.State == "PREPARE");
+            ReadUnread.Visible = HelperBuild.CanControl && v != null && v.Connected && !busy && Unread(v).Count > 0;
             bool ok = g == null || g.Check == null || g.Check.Ok;
             bool checking = g != null && (g.Phase == "start" || g.Phase == "pause");
             Resume.Text = !checking ? "Resume" : ok ? "Confirm and resume" : g.Phase == "pause" ? "Swapped, resume" : "Resume anyway";
@@ -3842,6 +3883,7 @@ namespace HueJob
             Remove.Location = new Point(Width - Pad - Remove.Width, 12);
             Edit.Location = new Point(Remove.Left - 6 - Edit.Width, 12);
             PrintFile.Location = new Point(Edit.Left - 6 - PrintFile.Width, 12);
+            ReadUnread.Location = new Point((PrintFile.Visible ? PrintFile.Left : Edit.Left) - 6 - ReadUnread.Width, 12);
             int y = 14;
             // Name and state.
             Size nameSize = TextRenderer.MeasureText(Printer.Name, Theme.Heading);
@@ -3899,7 +3941,13 @@ namespace HueJob
                             bool known = verdict.TryGetValue(tray.Slot, out row);
                             bool pulled = tray.Present == 0;
                             bool swapped = known && row.Swapped && !pulled;
-                            using (SolidBrush back = new SolidBrush(Theme.Raised)) g.FillRectangle(back, tile);
+                            // The slot being fed now gets a tinted tile.
+                            Color tileBack = tray.Loaded
+                                ? Color.FromArgb((Theme.Raised.R * 2 + Theme.Accent.R) / 3, (Theme.Raised.G * 2 + Theme.Accent.G) / 3, (Theme.Raised.B * 2 + Theme.Accent.B) / 3)
+                                : Theme.Raised;
+                            using (SolidBrush back = new SolidBrush(tileBack)) g.FillRectangle(back, tile);
+                            if (tray.Loaded)
+                                using (SolidBrush mark = new SolidBrush(Theme.Accent)) g.FillRectangle(mark, tile.X, tile.Y, 3, tile.Height);
                             using (Pen border = new Pen(known ? (row.Ok ? Theme.Ok : Theme.Bad) : Theme.Line)) g.DrawRectangle(border, tile);
                             Theme.Swatch(g, new Rectangle(tile.X + 8, tile.Y + 8, 26, 26), pulled || tray.Empty ? "" : swapped ? row.Want.Colour : tray.Colour);
                             TextRenderer.DrawText(g, "SLOT " + tray.Slot, Theme.SmallBold, new Point(tile.X + 42, tile.Y + 7), Theme.Fg);
@@ -3919,8 +3967,20 @@ namespace HueJob
                             else if (!tray.Empty) SpoolNames.Name(tray, out line, out colourName, out near);
                             TextRenderer.DrawText(g, line, Theme.Small, new Rectangle(tile.X + 42, tile.Y + 22, tileW - 46, 14), Theme.Dim,
                                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                            TextRenderer.DrawText(g, (near ? "~" : "") + colourName, Theme.SmallBold, new Rectangle(tile.X + 8, tile.Y + 38, tileW - 12, 14),
+                            bool showRemain = tray.Remain >= 0 && !pulled && !swapped;
+                            TextRenderer.DrawText(g, (near ? "~" : "") + colourName, Theme.SmallBold,
+                                new Rectangle(tile.X + 8, tile.Y + 38, tileW - 12 - (showRemain ? 36 : 0), 14),
                                 Theme.Fg, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                            if (showRemain)
+                            {
+                                // What is left on the spool, as the AMS estimates it for a tagged Bambu spool.
+                                Color level = tray.Remain <= 10 ? Theme.Bad : tray.Remain <= 25 ? Theme.Warn : Theme.Dim;
+                                TextRenderer.DrawText(g, tray.Remain + "%", Theme.Small, new Rectangle(tile.Right - 40, tile.Y + 38, 34, 14),
+                                    level, TextFormatFlags.Right | TextFormatFlags.NoPrefix);
+                                using (SolidBrush track = new SolidBrush(Theme.Line)) g.FillRectangle(track, tile.X + 4, tile.Bottom - 4, tile.Width - 8, 2);
+                                using (SolidBrush fill = new SolidBrush(tray.Remain <= 25 ? level : Theme.Ok))
+                                    g.FillRectangle(fill, tile.X + 4, tile.Bottom - 4, (tile.Width - 8) * tray.Remain / 100, 2);
+                            }
                             if (known)
                                 TextRenderer.DrawText(g, row.Ok ? "OK" : "NO", Theme.SmallBold, new Rectangle(tile.Right - 30, tile.Y + 6, 24, 14),
                                     row.Ok ? Theme.Ok : Theme.Bad, TextFormatFlags.Right);
@@ -5359,6 +5419,44 @@ namespace HueJob
             }
         }
 
+        /**
+         * Asks the AMS to read each slot's tag in turn, waiting for one to finish before the
+         * next: the AMS reads one slot at a time. A slot is given up on after 40 seconds.
+         */
+        void ReadSlots(string printerId, List<AmsTrayView> trays)
+        {
+            PrinterLink link = LinkFor(printerId);
+            if (link == null)
+            {
+                MessageBox.Show(this, "The helper could not ask the printer; it is not connected.", "HueJob printer helper");
+                return;
+            }
+            Thread reading = new Thread(delegate ()
+            {
+                foreach (AmsTrayView tray in trays)
+                {
+                    if (!link.ReadTag(tray.Unit, tray.Tray)) return;
+                    DateTime started = DateTime.UtcNow;
+                    bool seenReading = false;
+                    while ((DateTime.UtcNow - started).TotalSeconds < 40)
+                    {
+                        Thread.Sleep(1000);
+                        AmsTrayView now = null;
+                        PrinterView v = link.View();
+                        if (v != null && v.Ams != null)
+                            foreach (AmsUnitView unit in v.Ams)
+                                foreach (AmsTrayView t in unit.Trays)
+                                    if (t.Slot == tray.Slot) now = t;
+                        if (now == null) break;
+                        if (now.Reading || now.State == 15) { seenReading = true; continue; }
+                        if (!now.Empty || seenReading || (DateTime.UtcNow - started).TotalSeconds > 12) break;
+                    }
+                }
+            });
+            reading.IsBackground = true;
+            reading.Start();
+        }
+
         PrinterLink LinkFor(string id)
         {
             lock (linksGate)
@@ -5391,6 +5489,7 @@ namespace HueJob
                     if (link == null || !link.ReadTag(tray.Unit, tray.Tray))
                         MessageBox.Show(this, "The helper could not ask the printer; it is not connected.", "HueJob printer helper");
                 };
+                card.ReadUnreadClicked += trays => ReadSlots(chosen.Id, trays);
                 cards.Controls.Add(card);
             }
             cards.ResumeLayout();
