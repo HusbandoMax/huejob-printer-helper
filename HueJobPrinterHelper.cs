@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.6.0")]
-[assembly: AssemblyFileVersion("1.7.6.0")]
+[assembly: AssemblyVersion("1.7.7.0")]
+[assembly: AssemblyFileVersion("1.7.7.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.6";
+        public const string Number = "1.7.7";
     }
 
     /**
