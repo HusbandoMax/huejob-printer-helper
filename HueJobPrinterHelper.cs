@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.3.0")]
-[assembly: AssemblyFileVersion("1.7.3.0")]
+[assembly: AssemblyVersion("1.7.4.0")]
+[assembly: AssemblyFileVersion("1.7.4.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.3";
+        public const string Number = "1.7.4";
     }
 
     /**
@@ -258,6 +258,8 @@ namespace HueJob
         public string BambuStudio { get; set; }
         public bool OfferTestBuilds { get; set; }
         public string SkippedVersion { get; set; }
+        /** The main window's place: left, top, width, height, and 1 when maximised. */
+        public int[] Window { get; set; }
     }
 
     public class PrinterSettings
@@ -332,6 +334,8 @@ namespace HueJob
         public bool OfferTestBuilds;
         /** A version the user chose to skip; not offered again unless they check by hand. */
         public string SkippedVersion = "";
+        /** The main window's place when last closed: left, top, width, height, and 1 when maximised; null for the default. */
+        public int[] Window;
 
         public static Settings Load()
         {
@@ -365,6 +369,7 @@ namespace HueJob
                 settings.BambuStudio = saved.BambuStudio ?? "";
                 settings.OfferTestBuilds = saved.OfferTestBuilds;
                 settings.SkippedVersion = saved.SkippedVersion ?? "";
+                settings.Window = saved.Window != null && saved.Window.Length == 5 ? saved.Window : null;
                 if (saved.Printers != null)
                 {
                     foreach (SavedPrinter p in saved.Printers)
@@ -414,6 +419,7 @@ namespace HueJob
             saved.BambuStudio = BambuStudio;
             saved.OfferTestBuilds = OfferTestBuilds;
             saved.SkippedVersion = SkippedVersion;
+            saved.Window = Window;
             saved.Printers = new List<SavedPrinter>();
             foreach (PrinterSettings p in Printers)
             {
@@ -3930,7 +3936,7 @@ namespace HueJob
                     y += 6;
                     y += Theme.Text(g, "AMS " + (unit.Unit + 1), Theme.SmallBold, Theme.Dim, Pad, y, w) + 2;
                     int tileW = (w - 3 * 8) / 4;
-                    const int tileH = 54;
+                    const int tileH = 62;
                     foreach (AmsTrayView tray in unit.Trays)
                     {
                         Rectangle tile = new Rectangle(Pad + tray.Tray * (tileW + 8), y, tileW, tileH);
@@ -3977,9 +3983,9 @@ namespace HueJob
                                 Color level = tray.Remain <= 10 ? Theme.Bad : tray.Remain <= 25 ? Theme.Warn : Theme.Dim;
                                 TextRenderer.DrawText(g, tray.Remain + "%", Theme.Small, new Rectangle(tile.Right - 40, tile.Y + 38, 34, 14),
                                     level, TextFormatFlags.Right | TextFormatFlags.NoPrefix);
-                                using (SolidBrush track = new SolidBrush(Theme.Line)) g.FillRectangle(track, tile.X + 4, tile.Bottom - 4, tile.Width - 8, 2);
+                                using (SolidBrush track = new SolidBrush(Theme.Line)) g.FillRectangle(track, tile.X + 8, tile.Bottom - 7, tile.Width - 16, 3);
                                 using (SolidBrush fill = new SolidBrush(tray.Remain <= 25 ? level : Theme.Ok))
-                                    g.FillRectangle(fill, tile.X + 4, tile.Bottom - 4, (tile.Width - 8) * tray.Remain / 100, 2);
+                                    g.FillRectangle(fill, tile.X + 8, tile.Bottom - 7, (tile.Width - 16) * tray.Remain / 100, 3);
                             }
                             if (known)
                                 TextRenderer.DrawText(g, row.Ok ? "OK" : "NO", Theme.SmallBold, new Rectangle(tile.Right - 30, tile.Y + 6, 24, 14),
@@ -4952,6 +4958,7 @@ namespace HueJob
             ClientSize = new Size(1000, 700);
             MinimumSize = new Size(820, 560);
             StartPosition = FormStartPosition.CenterScreen;
+            PlaceWindow();
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             // The printers, as cards. Docked last, so it fills what is left.
@@ -6034,6 +6041,37 @@ namespace HueJob
             }
         }
 
+        /** Puts the window back where it was last closed, when that is still on a screen. */
+        void PlaceWindow()
+        {
+            int[] w = settings.Window;
+            if (w == null || w.Length != 5) return;
+            Rectangle place = new Rectangle(w[0], w[1], Math.Max(MinimumSize.Width, w[2]), Math.Max(MinimumSize.Height, w[3]));
+            bool onScreen = false;
+            foreach (Screen screen in Screen.AllScreens)
+            {
+                Rectangle seen = Rectangle.Intersect(screen.WorkingArea, place);
+                if (seen.Width >= 200 && seen.Height >= 100) onScreen = true;
+            }
+            if (!onScreen) return;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = place;
+            if (w[4] == 1) Load += delegate { if (Visible && WindowState != FormWindowState.Minimized) WindowState = FormWindowState.Maximized; };
+        }
+
+        /** Remembers where the window is, for next time. */
+        void RememberWindow()
+        {
+            if (!IsHandleCreated) return;
+            Rectangle place = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            if (place.Width < MinimumSize.Width || place.Height < MinimumSize.Height) return;
+            int[] w = new int[] { place.X, place.Y, place.Width, place.Height, WindowState == FormWindowState.Maximized ? 1 : 0 };
+            int[] old = settings.Window;
+            if (old != null && old.Length == 5 && old[0] == w[0] && old[1] == w[1] && old[2] == w[2] && old[3] == w[3] && old[4] == w[4]) return;
+            settings.Window = w;
+            try { settings.Save(); } catch { }
+        }
+
         void ShowWindow()
         {
             ShowInTaskbar = true;
@@ -6044,6 +6082,7 @@ namespace HueJob
 
         void Quit()
         {
+            RememberWindow();
             quitting = true;
             tray.Visible = false;
             lock (linksGate)
@@ -6056,6 +6095,7 @@ namespace HueJob
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             // Closing the window keeps watching from the tray; Quit there stops it.
+            if (Visible) RememberWindow();
             if (!quitting && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
