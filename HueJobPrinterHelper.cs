@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.4.0")]
-[assembly: AssemblyFileVersion("1.7.4.0")]
+[assembly: AssemblyVersion("1.7.5.0")]
+[assembly: AssemblyFileVersion("1.7.5.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.4";
+        public const string Number = "1.7.5";
     }
 
     /**
@@ -545,6 +545,8 @@ namespace HueJob
                         t["idx"] = tray.Idx;
                         if (tray.Present >= 0) t["present"] = tray.Present == 1;
                         if (tray.Reading) t["reading"] = true;
+                        if (tray.Remain >= 0) t["remain"] = tray.Remain;
+                        if (tray.Loaded) t["loaded"] = true;
                         trays.Add(t);
                     }
                     Dictionary<string, object> u = new Dictionary<string, object>();
