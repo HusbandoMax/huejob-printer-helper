@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.10.0")]
-[assembly: AssemblyFileVersion("1.7.10.0")]
+[assembly: AssemblyVersion("1.7.11.0")]
+[assembly: AssemblyFileVersion("1.7.11.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.10";
+        public const string Number = "1.7.11";
     }
 
     /**
@@ -3875,6 +3875,11 @@ namespace HueJob
         string error = "";
         GateState gate;
         const int Pad = 16;
+        const int Square = 18, SquareGap = 3;
+        /** Where each spool square of the pause list was drawn, with its tooltip. */
+        readonly List<KeyValuePair<Rectangle, string>> squares = new List<KeyValuePair<Rectangle, string>>();
+        readonly ToolTip squareTip = new ToolTip();
+        string tipShown = null;
         /** Where each AMS slot was drawn, for clicks. */
         readonly List<KeyValuePair<Rectangle, AmsTrayView>> tiles = new List<KeyValuePair<Rectangle, AmsTrayView>>();
         /** A slot whose tag the user asked the AMS to read. */
@@ -4025,6 +4030,45 @@ namespace HueJob
             if (file != null && FileDropped != null) BeginInvoke((Action)delegate { FileDropped(file); });
         }
 
+        /** A band's spool as a square of its colour, with its slot number on it. */
+        static void DrawSpoolSquare(Graphics g, Rectangle box, ColourBand band, bool dim)
+        {
+            Color colour = Theme.Line;
+            try { if (band.Colour.Length == 7) colour = ColorTranslator.FromHtml(band.Colour); } catch { }
+            using (SolidBrush fill = new SolidBrush(colour)) g.FillRectangle(fill, box);
+            bool light = colour.R * 299 + colour.G * 587 + colour.B * 114 > 140000;
+            TextRenderer.DrawText(g, band.Slot.ToString(), Theme.SmallBold, box, light ? Color.Black : Color.White,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            if (dim) using (SolidBrush shade = new SolidBrush(Color.FromArgb(110, Theme.Panel))) g.FillRectangle(shade, box);
+            using (Pen edge = new Pen(Theme.Line)) g.DrawRectangle(edge, box.X, box.Y, box.Width - 1, box.Height - 1);
+        }
+
+        /** "Slot 2: PLA Basic - Bambu Green, layers 21-30". */
+        static string SpoolTip(ColourBand band)
+        {
+            string name = System.Text.RegularExpressions.Regex.Replace(band.Name, @"\s*\(#[0-9A-Fa-f]{6}\)\s*$", "");
+            return "Slot " + band.Slot + ": " + name + ", layers " + band.FirstLayer + "-" + band.LastLayer;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            string tip = null;
+            foreach (KeyValuePair<Rectangle, string> square in squares)
+                if (square.Key.Contains(e.Location)) { tip = square.Value; break; }
+            if (tip == tipShown) return;
+            tipShown = tip;
+            if (tip == null) squareTip.Hide(this);
+            else squareTip.Show(tip, this, e.X + 12, e.Y + 16);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            tipShown = null;
+            squareTip.Hide(this);
+        }
+
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
@@ -4046,7 +4090,7 @@ namespace HueJob
         /** Lays the card out, drawing it when given a Graphics; returns the height it needs. */
         int Arrange(Graphics g)
         {
-            if (g != null) tiles.Clear();
+            if (g != null) { tiles.Clear(); squares.Clear(); }
             int w = Math.Max(200, Width - 2 * Pad);
             Remove.Location = new Point(Width - Pad - Remove.Width, 12);
             Edit.Location = new Point(Remove.Left - 6 - Edit.Width, 12);
@@ -4177,16 +4221,29 @@ namespace HueJob
             }
 
             // Every pause, pinned: done, now, next and later, with rough times.
-            List<KeyValuePair<string, string>> timeline = Timeline();
+            List<TimelineRow> timeline = Timeline();
             if (timeline.Count > 0)
             {
                 y += 10;
                 y += Theme.Text(g, "PAUSES", Theme.SmallBold, Theme.Dim, Pad, y, w) + 2;
-                foreach (KeyValuePair<string, string> row in timeline)
+                // The spools printed from each row on, as slot-numbered squares lined up on the right.
+                int most = 0;
+                foreach (TimelineRow row in timeline) most = Math.Max(most, row.Bands.Count);
+                int column = most * (Square + SquareGap);
+                foreach (TimelineRow row in timeline)
                 {
-                    string mark = row.Key == "done" ? "✓ " : row.Key == "now" ? "▶ " : row.Key == "next" ? "→ " : "  ";
-                    Color c = row.Key == "done" ? Theme.Dim : row.Key == "now" ? Theme.Warn : row.Key == "next" ? Theme.Accent : Theme.Fg;
-                    y += Theme.Text(g, mark + row.Value, row.Key == "now" || row.Key == "next" ? Theme.MonoBold : Theme.Mono, c, Pad, y, w) + 2;
+                    string mark = row.Kind == "done" ? "✓ " : row.Kind == "now" ? "▶ " : row.Kind == "next" ? "→ " : "  ";
+                    Color c = row.Kind == "done" ? Theme.Dim : row.Kind == "now" ? Theme.Warn : row.Kind == "next" ? Theme.Accent : Theme.Fg;
+                    int height = Theme.Text(g, mark + row.Text, row.Kind == "now" || row.Kind == "next" ? Theme.MonoBold : Theme.Mono, c, Pad, y, w - column - 8);
+                    int x = Pad + w - row.Bands.Count * (Square + SquareGap) + SquareGap;
+                    foreach (ColourBand band in row.Bands)
+                    {
+                        Rectangle box = new Rectangle(x, y + Math.Max(0, (height - Square) / 2), Square, Square);
+                        if (g != null) DrawSpoolSquare(g, box, band, row.Kind == "done");
+                        if (g != null) squares.Add(new KeyValuePair<Rectangle, string>(box, SpoolTip(band)));
+                        x += Square + SquareGap;
+                    }
+                    y += Math.Max(height, row.Bands.Count > 0 ? Square : 0) + 3;
                 }
             }
 
@@ -4310,27 +4367,70 @@ namespace HueJob
         }
 
         /** Every pause in the print, then the finish: "done", "now", "next" or "later" with its text. */
-        public List<KeyValuePair<string, string>> Timeline()
+        /** One row of the pause list: "done", "now", "next" or "later", its text, and the spools printed from there. */
+        public class TimelineRow
         {
-            List<KeyValuePair<string, string>> rows = new List<KeyValuePair<string, string>>();
+            public string Kind = "", Text = "";
+            public List<ColourBand> Bands = new List<ColourBand>();
+        }
+
+        /**
+         * The colour bands printed in layers first to last, in print order; a band split
+         * across rows shows in each, and the same spool twice in a row shows once.
+         */
+        public static List<ColourBand> BandsBetween(List<ColourBand> bands, int first, int last)
+        {
+            List<ColourBand> found = new List<ColourBand>();
+            foreach (ColourBand band in bands)
+            {
+                if (band.LastLayer < first || band.FirstLayer > last) continue;
+                ColourBand before = found.Count > 0 ? found[found.Count - 1] : null;
+                if (before != null && before.Slot == band.Slot && before.Colour == band.Colour) continue;
+                found.Add(band);
+            }
+            return found;
+        }
+
+        public List<TimelineRow> Timeline()
+        {
+            List<TimelineRow> rows = new List<TimelineRow>();
             if (view == null || !view.Connected || view.Sheet == null || view.Sheet.Pauses.Count == 0) return rows;
             if (view.State != "RUNNING" && view.State != "PAUSE" && view.State != "PREPARE") return rows;
             SwapPause here = PauseCodes.SwapAt(view);
+            List<ColourBand> bands = view.Bands ?? new List<ColourBand>();
+            int top = Math.Max(view.TotalLayers, bands.Count > 0 ? bands[bands.Count - 1].LastLayer : 0);
+            List<SwapPause> pauses = view.Sheet.Pauses;
+
+            TimelineRow start = new TimelineRow();
+            bool starting = view.State == "PREPARE" || view.Layer <= 1;
+            start.Kind = starting ? "now" : "done";
+            start.Text = "Start  ·  layer 1" + (starting ? "  ·  now" : "  ·  done");
+            start.Bands = BandsBetween(bands, 1, pauses[0].Layer - 1);
+            rows.Add(start);
+
             bool nextShown = false;
-            foreach (SwapPause pause in view.Sheet.Pauses)
+            for (int i = 0; i < pauses.Count; i++)
             {
+                SwapPause pause = pauses[i];
+                TimelineRow row = new TimelineRow();
                 string text = "Pause " + pause.Number + "  ·  layer " + pause.Layer;
-                if (here != null && pause.Number == here.Number) rows.Add(new KeyValuePair<string, string>("now", text + "  ·  now"));
-                else if (pause.Layer <= view.Layer) rows.Add(new KeyValuePair<string, string>("done", text + "  ·  done"));
+                if (here != null && pause.Number == here.Number) { row.Kind = "now"; row.Text = text + "  ·  now"; }
+                else if (pause.Layer <= view.Layer) { row.Kind = "done"; row.Text = text + "  ·  done"; }
                 else
                 {
                     string when = When(MinutesUntil(pause.Layer));
-                    rows.Add(new KeyValuePair<string, string>(nextShown ? "later" : "next", text + (when.Length > 0 ? "  ·  " + when : "")));
+                    row.Kind = nextShown ? "later" : "next";
+                    row.Text = text + (when.Length > 0 ? "  ·  " + when : "");
                     nextShown = true;
                 }
+                row.Bands = BandsBetween(bands, pause.Layer, i + 1 < pauses.Count ? pauses[i + 1].Layer - 1 : Math.Max(top, pause.Layer));
+                rows.Add(row);
             }
             string finish = view.TotalLayers > 0 ? When(MinutesUntil(view.TotalLayers)) : "";
-            rows.Add(new KeyValuePair<string, string>("later", "Finish" + (finish.Length > 0 ? "  ·  " + finish : "")));
+            TimelineRow end = new TimelineRow();
+            end.Kind = "later";
+            end.Text = "Finish" + (finish.Length > 0 ? "  ·  " + finish : "");
+            rows.Add(end);
             return rows;
         }
     }
