@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.7.0")]
-[assembly: AssemblyFileVersion("1.7.7.0")]
+[assembly: AssemblyVersion("1.7.8.0")]
+[assembly: AssemblyFileVersion("1.7.8.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.7";
+        public const string Number = "1.7.8";
     }
 
     /**
@@ -442,7 +442,7 @@ namespace HueJob
     {
         static readonly string[] Fields = {
             "gcode_state", "layer_num", "total_layer_num", "mc_percent", "mc_remaining_time",
-            "subtask_name", "gcode_file", "print_error", "stg_cur"
+            "subtask_name", "gcode_file", "print_error", "stg_cur", "nozzle_temper", "nozzle_target_temper"
         };
 
         public readonly PrinterSettings Settings;
@@ -730,6 +730,35 @@ namespace HueJob
                 units.Add(view);
             }
             return units;
+        }
+
+        /**
+         * Sets the nozzle temperature (0 turns the heater off) with one G-code line; the printer
+         * takes it while a print is paused, for pulling out stuck filament. False when not sent.
+         */
+        public bool Heat(int temp)
+        {
+#if !PRINTER_CONTROL
+            return false;
+#else
+            if (temp < 0 || temp > 280) return false;
+            lock (gate)
+            {
+                if (!connected || requestTopic.Length == 0) return false;
+            }
+            try
+            {
+                string body = "{\"print\":{\"sequence_id\":\"" + (Environment.TickCount & 0xFFFF) +
+                    "\",\"command\":\"gcode_line\",\"param\":\"M104 S" + temp + "\\n\"}}";
+                Write(Packet(0x30, Concat(Str(requestTopic), Encoding.UTF8.GetBytes(body))));
+                PauseCodes.Log(string.Format("{0:yyyy-MM-dd HH:mm:ss}\t{1}\tset the nozzle to {2} C", DateTime.Now, Settings.Name, temp));
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+#endif
         }
 
         /** Sends the printer a command: "pause" or "resume". False when it could not be sent. */
@@ -4245,9 +4274,18 @@ namespace HueJob
                         foreach (object item in asked)
                         {
                             Dictionary<string, object> command = item as Dictionary<string, object>;
-                            object printer, name;
+                            object printer, name, temp;
                             if (command != null && command.TryGetValue("printer", out printer) && command.TryGetValue("command", out name))
-                                onCommand(Convert.ToString(printer), Convert.ToString(name));
+                            {
+                                string what = Convert.ToString(name);
+                                // heat carries its temperature: passed on as "heat:220".
+                                if (what == "heat")
+                                {
+                                    if (!command.TryGetValue("temp", out temp)) continue;
+                                    what = "heat:" + Convert.ToInt32(temp);
+                                }
+                                onCommand(Convert.ToString(printer), what);
+                            }
                         }
                     }
                 }
@@ -5532,7 +5570,17 @@ namespace HueJob
             // Resumes asked for on HueJob's Printer panel.
             KeyValuePair<string, string> command;
             while (commands.TryDequeue(out command))
+            {
                 if (command.Value == "resume") Confirm(command.Key);
+                else if (command.Value.StartsWith("heat:"))
+                {
+                    int temp;
+                    if (!int.TryParse(command.Value.Substring(5), out temp)) continue;
+                    lock (linksGate)
+                        foreach (PrinterLink l in links)
+                            if (l.Settings.Id == command.Key) l.Heat(temp);
+                }
+            }
 
             List<PrinterView> views = new List<PrinterView>();
             Dictionary<string, PrinterLink> byId = new Dictionary<string, PrinterLink>();
