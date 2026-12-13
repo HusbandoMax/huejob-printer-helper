@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.11.0")]
-[assembly: AssemblyFileVersion("1.7.11.0")]
+[assembly: AssemblyVersion("1.7.12.0")]
+[assembly: AssemblyFileVersion("1.7.12.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.11";
+        public const string Number = "1.7.12";
     }
 
     /**
@@ -4375,8 +4375,9 @@ namespace HueJob
         }
 
         /**
-         * The colour bands printed in layers first to last, in print order; a band split
-         * across rows shows in each, and the same spool twice in a row shows once.
+         * The spools used in layers first to last, once each, in slot order; a spool's
+         * layers run from its first to its last band there. A band split across rows shows
+         * in each.
          */
         public static List<ColourBand> BandsBetween(List<ColourBand> bands, int first, int last)
         {
@@ -4384,10 +4385,16 @@ namespace HueJob
             foreach (ColourBand band in bands)
             {
                 if (band.LastLayer < first || band.FirstLayer > last) continue;
-                ColourBand before = found.Count > 0 ? found[found.Count - 1] : null;
-                if (before != null && before.Slot == band.Slot && before.Colour == band.Colour) continue;
-                found.Add(band);
+                ColourBand seen = found.Find(b => b.Slot == band.Slot && b.Colour == band.Colour);
+                if (seen == null)
+                {
+                    found.Add(new ColourBand { FirstLayer = band.FirstLayer, LastLayer = band.LastLayer, Slot = band.Slot, Name = band.Name, Colour = band.Colour });
+                    continue;
+                }
+                seen.FirstLayer = Math.Min(seen.FirstLayer, band.FirstLayer);
+                seen.LastLayer = Math.Max(seen.LastLayer, band.LastLayer);
             }
+            found.Sort((a, b) => a.Slot.CompareTo(b.Slot));
             return found;
         }
 
