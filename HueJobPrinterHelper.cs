@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.9.0")]
-[assembly: AssemblyFileVersion("1.7.9.0")]
+[assembly: AssemblyVersion("1.7.10.0")]
+[assembly: AssemblyFileVersion("1.7.10.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.9";
+        public const string Number = "1.7.10";
     }
 
     /**
@@ -754,6 +754,7 @@ namespace HueJob
                     "\",\"command\":\"gcode_line\",\"param\":\"M104 S" + temp + "\\n\"}}";
                 Write(Packet(0x30, Concat(Str(requestTopic), Encoding.UTF8.GetBytes(body))));
                 PauseCodes.Log(string.Format("{0:yyyy-MM-dd HH:mm:ss}\t{1}\tset the nozzle to {2} C", DateTime.Now, Settings.Name, temp));
+                AmsHistory.Write(Settings.Id, "helper set the nozzle to " + temp + " C");
                 return true;
             }
             catch
@@ -779,6 +780,7 @@ namespace HueJob
                 string body = "{\"print\":{\"sequence_id\":\"" + (Environment.TickCount & 0xFFFF) +
                     "\",\"command\":\"" + command + "\",\"param\":\"\"}}";
                 Write(Packet(0x30, Concat(Str(requestTopic), Encoding.UTF8.GetBytes(body))));
+                AmsHistory.Write(Settings.Id, "helper sent " + command);
                 return true;
             }
             catch
@@ -2604,6 +2606,115 @@ namespace HueJob
             {
                 // The log is a help, not a need.
             }
+        }
+    }
+
+    /**
+     * A per-printer timeline of what the AMS reported and what the helper made of it, so a
+     * wrong colour can be traced afterwards: every slot change (spool, tag state, filament in
+     * the feeder), the slot being fed, the print's state and layer, each line of the AMS check,
+     * every slot counted as swapped and why, and every pause or resume the helper sent.
+     * Written to history-<printer>.log beside the settings; only changes are written.
+     */
+    static class AmsHistory
+    {
+        const long MaxBytes = 3 * 1024 * 1024;
+        static readonly Dictionary<string, Dictionary<string, string>> last = new Dictionary<string, Dictionary<string, string>>();
+        static readonly object gate = new object();
+
+        static string PathFor(string printerId)
+        {
+            string id = System.Text.RegularExpressions.Regex.Replace(printerId ?? "", "[^A-Za-z0-9_-]", "");
+            return Path.Combine(Path.GetDirectoryName(Settings.FilePath), "history-" + (id.Length > 0 ? id : "printer") + ".log");
+        }
+
+        public static void Write(string printerId, string text)
+        {
+            lock (gate)
+            {
+                try
+                {
+                    string file = PathFor(printerId);
+                    Directory.CreateDirectory(Path.GetDirectoryName(file));
+                    FileInfo info = new FileInfo(file);
+                    if (info.Exists && info.Length > MaxBytes)
+                    {
+                        string old = file + ".old";
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(file, old);
+                    }
+                    File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\t" + text + Environment.NewLine, Encoding.UTF8);
+                }
+                catch
+                {
+                    // The history is a help, not a need.
+                }
+            }
+        }
+
+        /** Writes what changed for this printer since the last call. */
+        public static void Record(PrinterView v, GateState g)
+        {
+            if (v == null) return;
+            Dictionary<string, string> now = new Dictionary<string, string>();
+            if (!v.Connected)
+            {
+                now["link"] = "not connected";
+            }
+            else
+            {
+                now["link"] = "connected";
+                now["print"] = "state " + (v.State.Length > 0 ? v.State : "?") + ", layer " + v.Layer + " of " + v.TotalLayers +
+                    (v.Error > 0 ? ", error " + PauseCodes.Hex(v.Error) : "") + (v.File.Length > 0 ? ", " + v.File : "");
+                string feeding = "none";
+                foreach (AmsUnitView unit in v.Ams ?? new List<AmsUnitView>())
+                    foreach (AmsTrayView tray in unit.Trays)
+                    {
+                        if (tray.Loaded) feeding = "slot " + tray.Slot + " (" + AmsCheck.TrayLabel(tray) + ")";
+                        now["slot " + tray.Slot] = AmsCheck.TrayLabel(tray) +
+                            (tray.Colour.Length > 0 ? " " + tray.Colour : "") + (tray.Idx.Length > 0 ? " " + tray.Idx : "") +
+                            (tray.Tagged ? ", tagged" : ", no tag") +
+                            ", AMS state " + tray.State + ", feeder " + (tray.Present == 1 ? "has filament" : tray.Present == 0 ? "empty" : "?") +
+                            (tray.Reading ? ", reading tag" : "");
+                    }
+                now["feeding"] = feeding;
+            }
+            if (g != null)
+            {
+                if (g.Check != null)
+                {
+                    now["check"] = g.Check.Phase + (g.Check.Pause > 0 ? " " + g.Check.Pause : "") + ": " + (g.Check.Ok ? "every slot matches" : "does not match");
+                    foreach (SlotRow row in g.Check.Rows)
+                        now["check slot " + row.Want.Slot] = "wants " + row.Want.Name + (row.Want.Colour.Length > 0 ? " " + row.Want.Colour : "") + ": " +
+                            (!row.Ok ? row.Problem : row.Swapped ? "counted as swapped (the printer still shows the old spool)" : "OK");
+                }
+                foreach (KeyValuePair<int, SwapMark> mark in g.Marks)
+                    now["swapped slot " + mark.Key] = "to " + mark.Value.Want.Name + ", " + mark.Value.How +
+                        " (old spool " + mark.Value.StaleColour + " " + mark.Value.StaleIdx + ")";
+                if (g.AutoIn >= 0) now["auto"] = "resuming by itself";
+            }
+            Dictionary<string, string> before;
+            lock (gate)
+            {
+                if (!last.TryGetValue(v.Id, out before)) before = null;
+                // A dropped link says nothing new about the AMS: keep what was last known.
+                if (!v.Connected && before != null)
+                    foreach (KeyValuePair<string, string> pair in before)
+                        if (!now.ContainsKey(pair.Key)) now[pair.Key] = pair.Value;
+                last[v.Id] = now;
+            }
+            List<string> lines = new List<string>();
+            foreach (KeyValuePair<string, string> pair in now)
+            {
+                string was = null;
+                if (before != null && before.TryGetValue(pair.Key, out was) && was == pair.Value) continue;
+                lines.Add(pair.Key + ": " + pair.Value + (before != null && was != null ? "   (was: " + was + ")" : ""));
+            }
+            if (before != null)
+                foreach (KeyValuePair<string, string> pair in before)
+                    if (!now.ContainsKey(pair.Key)) lines.Add(pair.Key + ": gone   (was: " + pair.Value + ")");
+            if (before == null) lines.Insert(0, "helper " + HelperVersion.Number + " watching " + v.Name);
+            foreach (string line in lines) Write(v.Id, line);
         }
     }
 
@@ -5637,6 +5748,7 @@ namespace HueJob
                 PrinterLink l = byId[v.Id];
                 GateState gate = amsGate.Update(v, settings, l.Send);
                 nextGates[v.Id] = gate;
+                AmsHistory.Record(v, gate);
                 snapshots[v.Id] = AmsGate.Snapshot(gate);
             }
             gates = nextGates;
