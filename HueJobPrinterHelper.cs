@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.8.0")]
-[assembly: AssemblyFileVersion("1.7.8.0")]
+[assembly: AssemblyVersion("1.7.9.0")]
+[assembly: AssemblyFileVersion("1.7.9.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.8";
+        public const string Number = "1.7.9";
     }
 
     /**
@@ -586,6 +586,8 @@ namespace HueJob
                 view.RemainingMin = Number("mc_remaining_time");
                 view.Stage = Number("stg_cur");
                 view.Percent = Number("mc_percent");
+                view.Nozzle = Number("nozzle_temper");
+                view.NozzleTarget = Number("nozzle_target_temper");
                 view.File = Text("subtask_name");
                 view.Ams = AmsUnits();
                 view.Error = Number("print_error");
@@ -1654,6 +1656,8 @@ namespace HueJob
         public string Id, Name, State, File, SheetError, SheetSource = "";
         public bool Connected;
         public int Layer, TotalLayers, RemainingMin, Stage, Percent;
+        /** The nozzle's temperature and target, °C; -1 when the printer has not said. */
+        public int Nozzle = -1, NozzleTarget = -1;
         /** The printer's print_error, 0 when none; -1 when it has not said. */
         public int Error = -1;
         public List<string> Hms = new List<string>();
@@ -3750,6 +3754,12 @@ namespace HueJob
         public readonly Button PrintFile = Theme.MakeButton("Print a file", false);
         public readonly Button ReadUnread = Theme.MakeButton("Read unread slots", false);
         public readonly Button Resume = Theme.MakeButton("Confirm and resume", true);
+        /** Nozzle heat, for pulling out stuck filament while the print is paused. */
+        public readonly Button Heat220 = Theme.MakeButton("Heat nozzle 220 °C", false);
+        public readonly Button Heat250 = Theme.MakeButton("Heat nozzle 250 °C", false);
+        public readonly Button HeatOff = Theme.MakeButton("Heater off", false);
+        /** The nozzle temperature asked for: 220, 250, or 0 for off. */
+        public event Action<int> HeatClicked;
         PrinterView view;
         string error = "";
         GateState gate;
@@ -3784,6 +3794,14 @@ namespace HueJob
                 List<AmsTrayView> unread = Unread(view);
                 if (unread.Count > 0 && ReadUnreadClicked != null) ReadUnreadClicked(unread);
             };
+            foreach (Button heat in new[] { Heat220, Heat250, HeatOff })
+            {
+                heat.Size = new Size(heat == HeatOff ? 120 : 180, 26);
+                heat.Visible = false;
+                int temp = heat == Heat220 ? 220 : heat == Heat250 ? 250 : 0;
+                heat.Click += delegate { if (HeatClicked != null) HeatClicked(temp); };
+                Controls.Add(heat);
+            }
             AllowDrop = HelperBuild.CanControl;
             Controls.Add(Edit);
             Controls.Add(Remove);
@@ -3813,6 +3831,8 @@ namespace HueJob
             gate = g;
             bool paused = v != null && v.Connected && v.State == "PAUSE";
             Resume.Visible = paused && HelperBuild.CanControl;
+            bool heatable = HelperBuild.CanControl && v != null && v.Connected;
+            Heat220.Visible = Heat250.Visible = HeatOff.Visible = heatable;
             // The AMS is not asked to read tags while it may be feeding a print.
             bool busy = v != null && (v.State == "RUNNING" || v.State == "PREPARE");
             ReadUnread.Visible = HelperBuild.CanControl && v != null && v.Connected && !busy && Unread(v).Count > 0;
@@ -4064,6 +4084,18 @@ namespace HueJob
             {
                 if (line.Value) y += 6;
                 y += Theme.Text(g, line.Key, line.Value ? Theme.MonoBold : Theme.Mono, line.Value ? Theme.Fg : Theme.Dim, Pad, y, w) + 2;
+            }
+
+            if (Heat220.Visible)
+            {
+                y += 10;
+                string nozzle = view.Nozzle < 0 ? "Nozzle" :
+                    "Nozzle " + view.Nozzle + " °C" + (view.NozzleTarget >= 0 ? " / target " + view.NozzleTarget + " °C" : "");
+                y += Theme.Text(g, nozzle, Theme.Mono, Theme.Dim, Pad, y, w) + 4;
+                Heat220.Location = new Point(Pad, y);
+                Heat250.Location = new Point(Heat220.Right + 8, y);
+                HeatOff.Location = new Point(Heat250.Right + 8, y);
+                y += Heat220.Height;
             }
 
             if (Resume.Visible)
@@ -5537,6 +5569,12 @@ namespace HueJob
                         MessageBox.Show(this, "The helper could not ask the printer; it is not connected.", "HueJob printer helper");
                 };
                 card.ReadUnreadClicked += trays => ReadSlots(chosen.Id, trays);
+                card.HeatClicked += temp =>
+                {
+                    PrinterLink link = LinkFor(chosen.Id);
+                    if (link == null || !link.Heat(temp))
+                        MessageBox.Show(this, "The helper could not ask the printer; it is not connected.", "HueJob printer helper");
+                };
                 cards.Controls.Add(card);
             }
             cards.ResumeLayout();
