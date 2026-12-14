@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.12.0")]
-[assembly: AssemblyFileVersion("1.7.12.0")]
+[assembly: AssemblyVersion("1.7.13.0")]
+[assembly: AssemblyFileVersion("1.7.13.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.12";
+        public const string Number = "1.7.13";
     }
 
     /**
@@ -1752,6 +1752,11 @@ namespace HueJob
         public bool Swap;
         /** Counted as swapped though the printer still shows the old spool: seen pulled out and refilled, or confirmed. */
         public bool Swapped;
+        /**
+         * What the slot holds from a swap the printer has not read, wanted here or not; null when
+         * the printer's own report for the slot stands.
+         */
+        public SpoolWant Held;
     }
 
     /**
@@ -1984,14 +1989,18 @@ namespace HueJob
             return swaps;
         }
 
-        /** Whether a swap mark still stands for a slot: same spool wanted, and the printer still reports the old one. */
-        public static bool MarkHolds(SwapMark mark, SpoolWant want, AmsTrayView have)
+        /** Whether a swap mark still stands for a slot: the printer still reports the old spool. */
+        public static bool MarkStands(SwapMark mark, AmsTrayView have)
         {
-            if (mark == null || have == null || have.Empty) return false;
-            bool sameWant = want.Colour.Length > 0 && mark.Want.Colour.Length > 0
-                ? SameSpoolColour(want.Colour, mark.Want.Colour)
-                : want.Name == mark.Want.Name;
-            return sameWant && have.Colour == mark.StaleColour && have.Idx == mark.StaleIdx;
+            return mark != null && have != null && !have.Empty && have.Colour == mark.StaleColour && have.Idx == mark.StaleIdx;
+        }
+
+        /** Whether a mark's spool is the one wanted. */
+        public static bool SameSpool(SpoolWant want, SpoolWant marked)
+        {
+            return want.Colour.Length > 0 && marked.Colour.Length > 0
+                ? SameSpoolColour(want.Colour, marked.Colour)
+                : want.Name == marked.Name;
         }
 
         /** The check for where the printer is, or null when there is no sheet or nothing known of the AMS. */
@@ -2035,7 +2044,13 @@ namespace HueJob
                 else if (row.Have.Empty && row.Have.Present == 1)
                     row.Problem = "it has filament the AMS has not read (re-read the slot on the printer)";
                 else if (row.Have.Empty) row.Problem = "the slot is empty";
-                else if (MarkHolds(mark, want, row.Have)) row.Swapped = true;
+                else if (MarkStands(mark, row.Have))
+                {
+                    // The slot holds the marked spool, whichever one the sheet wants there now.
+                    row.Held = mark.Want;
+                    if (SameSpool(want, mark.Want)) row.Swapped = true;
+                    else row.Problem = "it holds " + mark.Want.Name + " (swapped in, the printer still shows the old spool)";
+                }
                 else if (row.Have.Colour.Length == 0) row.Problem = "the printer does not say its colour";
                 else if (want.Colour.Length > 0 && !SameSpoolColour(want.Colour, row.Have.Colour))
                     row.Problem = "it holds " + TrayLabel(row.Have);
@@ -3525,8 +3540,15 @@ namespace HueJob
                     foreach (KeyValuePair<int, SpoolWant> swap in AmsCheck.SwapsAt(v.Sheet, here.Number))
                     {
                         AmsTrayView tray;
-                        if (st.Marks.ContainsKey(swap.Key) || !trays.TryGetValue(swap.Key, out tray) || tray.Empty) continue;
-                        if (AmsCheck.SameSpoolColour(swap.Value.Colour, tray.Colour)) continue;
+                        if (!trays.TryGetValue(swap.Key, out tray) || tray.Empty) continue;
+                        // A mark from an earlier pause is replaced: the slot now holds this pause's spool.
+                        SwapMark earlier;
+                        st.Marks.TryGetValue(swap.Key, out earlier);
+                        if (AmsCheck.MarkStands(earlier, tray))
+                        {
+                            if (AmsCheck.SameSpool(swap.Value, earlier.Want)) continue;
+                        }
+                        else if (AmsCheck.SameSpoolColour(swap.Value.Colour, tray.Colour)) continue;
                         SwapMark mark = new SwapMark();
                         mark.Want = swap.Value;
                         mark.StaleColour = tray.Colour;
@@ -3745,8 +3767,8 @@ namespace HueJob
                 TextRenderer.DrawText(g, row.Want.Name, Theme.Small, new Rectangle(94, y, half - 30, RowHeight), Theme.Fg,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 bool pulled = row.Have != null && row.Have.Present == 0;
-                string have = pulled ? "no filament in" : row.Swapped ? row.Want.Name + " (swapped, tag not read)" : AmsCheck.TrayLabel(row.Have);
-                string haveColour = pulled || row.Have == null || row.Have.Empty ? "" : row.Swapped ? row.Want.Colour : row.Have.Colour;
+                string have = pulled ? "no filament in" : row.Held != null ? row.Held.Name + " (swapped, tag not read)" : AmsCheck.TrayLabel(row.Have);
+                string haveColour = pulled || row.Have == null || row.Have.Empty ? "" : row.Held != null ? row.Held.Colour : row.Have.Colour;
                 Theme.Swatch(g, new Rectangle(70 + half, y + 6, 18, 18), haveColour);
                 TextRenderer.DrawText(g, have, Theme.Small, new Rectangle(94 + half, y, half - 40, RowHeight), Theme.Fg,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
@@ -4152,7 +4174,8 @@ namespace HueJob
                             SlotRow row;
                             bool known = verdict.TryGetValue(tray.Slot, out row);
                             bool pulled = tray.Present == 0;
-                            bool swapped = known && row.Swapped && !pulled;
+                            SpoolWant held = known && !pulled ? row.Held : null;
+                            bool swapped = held != null;
                             // The slot being fed now gets a tinted tile.
                             Color tileBack = tray.Loaded
                                 ? Color.FromArgb((Theme.Raised.R * 2 + Theme.Accent.R) / 3, (Theme.Raised.G * 2 + Theme.Accent.G) / 3, (Theme.Raised.B * 2 + Theme.Accent.B) / 3)
@@ -4161,7 +4184,7 @@ namespace HueJob
                             if (tray.Loaded)
                                 using (SolidBrush mark = new SolidBrush(Theme.Accent)) g.FillRectangle(mark, tile.X, tile.Y, 3, tile.Height);
                             using (Pen border = new Pen(known ? (row.Ok ? Theme.Ok : Theme.Bad) : Theme.Line)) g.DrawRectangle(border, tile);
-                            Theme.Swatch(g, new Rectangle(tile.X + 8, tile.Y + 8, 26, 26), pulled || tray.Empty ? "" : swapped ? row.Want.Colour : tray.Colour);
+                            Theme.Swatch(g, new Rectangle(tile.X + 8, tile.Y + 8, 26, 26), pulled || tray.Empty ? "" : swapped ? held.Colour : tray.Colour);
                             TextRenderer.DrawText(g, "SLOT " + tray.Slot, Theme.SmallBold, new Point(tile.X + 42, tile.Y + 7), Theme.Fg);
                             string line = "empty", colourName = "";
                             bool near = false;
@@ -4174,7 +4197,7 @@ namespace HueJob
                             else if (swapped)
                             {
                                 line = "swapped";
-                                colourName = row.Want.Name;
+                                colourName = held.Name;
                             }
                             else if (!tray.Empty) SpoolNames.Name(tray, out line, out colourName, out near);
                             TextRenderer.DrawText(g, line, Theme.Small, new Rectangle(tile.X + 42, tile.Y + 22, tileW - 46, 14), Theme.Dim,
