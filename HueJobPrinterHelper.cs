@@ -47,8 +47,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.13.0")]
-[assembly: AssemblyFileVersion("1.7.13.0")]
+[assembly: AssemblyVersion("1.7.14.0")]
+[assembly: AssemblyFileVersion("1.7.14.0")]
 
 namespace HueJob
 {
@@ -70,7 +70,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.13";
+        public const string Number = "1.7.14";
     }
 
     /**
@@ -558,6 +558,8 @@ namespace HueJob
                 if (hms.Count > 0) state["hms"] = new List<string>(hms);
                 // Whether HueJob's Printer panel may offer to resume this printer through the helper.
                 state["canResume"] = HelperBuild.CanControl;
+                // This helper takes "loaded": the wanted rolls are in though the AMS has not read them.
+                state["canTell"] = true;
                 if (jobName.Length > 0)
                 {
                     Dictionary<string, object> job = new Dictionary<string, object>();
@@ -1757,19 +1759,29 @@ namespace HueJob
          * the printer's own report for the slot stands.
          */
         public SpoolWant Held;
+        /** Held because someone said so ("These rolls are loaded"), not from a swap. */
+        public bool Told;
+        /** Wrong by the printer's report, with filament in: it can be set to the wanted roll by hand. */
+        public bool CanTell;
     }
 
     /**
-     * A slot swapped during a pause. The AMS does not read a spool's tag while the
-     * printer is paused, so the printer goes on reporting the old spool. The swap
-     * stands for as long as the printer reports that same old spool for the slot.
+     * A slot swapped during a pause, or set by hand because the AMS has not read its
+     * roll. The AMS does not read a spool's tag while the printer is paused, so the
+     * printer goes on reporting the old spool (or none). The mark stands for as long
+     * as the printer reports that same thing for the slot.
      */
     class SwapMark
     {
         public SpoolWant Want;
         public string StaleColour = "";
         public string StaleIdx = "";
-        /** "seen" when the feeder sensor saw the spool go out and come back, "confirmed" when someone confirmed it. */
+        /** The printer showed no spool at all: filament in the slot that the AMS has not read. */
+        public bool StaleEmpty;
+        /**
+         * "seen" when the feeder sensor saw the spool go out and come back, "confirmed" when someone
+         * confirmed the swap, "told" when someone said the wanted roll is in.
+         */
         public string How = "";
     }
 
@@ -1780,6 +1792,8 @@ namespace HueJob
         public int Pause;
         public List<SlotRow> Rows = new List<SlotRow>();
         public bool Ok;
+        /** A slot that does not match has filament in, so "These rolls are loaded" can settle it. */
+        public bool CanTell { get { return Rows.Exists(delegate (SlotRow row) { return row.CanTell; }); } }
     }
 
     /**
@@ -1992,7 +2006,13 @@ namespace HueJob
         /** Whether a swap mark still stands for a slot: the printer still reports the old spool. */
         public static bool MarkStands(SwapMark mark, AmsTrayView have)
         {
-            return mark != null && have != null && !have.Empty && have.Colour == mark.StaleColour && have.Idx == mark.StaleIdx;
+            return mark != null && have != null && have.Empty == mark.StaleEmpty && have.Colour == mark.StaleColour && have.Idx == mark.StaleIdx;
+        }
+
+        /** Whether there is filament in a slot, read or not. */
+        static bool HasFilament(AmsTrayView have)
+        {
+            return have != null && (have.Present == 1 || (have.Present < 0 && !have.Empty));
         }
 
         /** Whether a mark's spool is the one wanted. */
@@ -2041,20 +2061,23 @@ namespace HueJob
                 if (marks != null) marks.TryGetValue(want.Slot, out mark);
                 if (row.Have == null) row.Problem = "the AMS has no such slot";
                 else if (row.Have.Present == 0) row.Problem = "no filament in the slot";
-                else if (row.Have.Empty && row.Have.Present == 1)
-                    row.Problem = "it has filament the AMS has not read (re-read the slot on the printer)";
-                else if (row.Have.Empty) row.Problem = "the slot is empty";
                 else if (MarkStands(mark, row.Have))
                 {
                     // The slot holds the marked spool, whichever one the sheet wants there now.
                     row.Held = mark.Want;
+                    row.Told = mark.How == "told";
                     if (SameSpool(want, mark.Want)) row.Swapped = true;
-                    else row.Problem = "it holds " + mark.Want.Name + " (swapped in, the printer still shows the old spool)";
+                    else row.Problem = "it holds " + mark.Want.Name +
+                        (row.Told ? " (set by you, the AMS has not read it)" : " (swapped in, the printer still shows the old spool)");
                 }
+                else if (row.Have.Empty && row.Have.Present == 1)
+                    row.Problem = "it has filament the AMS has not read (re-read the slot on the printer)";
+                else if (row.Have.Empty) row.Problem = "the slot is empty";
                 else if (row.Have.Colour.Length == 0) row.Problem = "the printer does not say its colour";
                 else if (want.Colour.Length > 0 && !SameSpoolColour(want.Colour, row.Have.Colour))
                     row.Problem = "it holds " + TrayLabel(row.Have);
                 row.Ok = row.Problem.Length == 0;
+                row.CanTell = !row.Ok && HasFilament(row.Have);
                 if (!row.Ok) result.Ok = false;
                 result.Rows.Add(row);
             }
@@ -2701,7 +2724,7 @@ namespace HueJob
                     now["check"] = g.Check.Phase + (g.Check.Pause > 0 ? " " + g.Check.Pause : "") + ": " + (g.Check.Ok ? "every slot matches" : "does not match");
                     foreach (SlotRow row in g.Check.Rows)
                         now["check slot " + row.Want.Slot] = "wants " + row.Want.Name + (row.Want.Colour.Length > 0 ? " " + row.Want.Colour : "") + ": " +
-                            (!row.Ok ? row.Problem : row.Swapped ? "counted as swapped (the printer still shows the old spool)" : "OK");
+                            (!row.Ok ? row.Problem : row.Told ? "set by hand (the AMS has not read it)" : row.Swapped ? "counted as swapped (the printer still shows the old spool)" : "OK");
                 }
                 foreach (KeyValuePair<int, SwapMark> mark in g.Marks)
                     now["swapped slot " + mark.Key] = "to " + mark.Value.Want.Name + ", " + mark.Value.How +
@@ -3381,7 +3404,8 @@ namespace HueJob
             foreach (KeyValuePair<int, SwapMark> mark in st.Marks)
             {
                 AmsTrayView tray;
-                if (!trays.TryGetValue(mark.Key, out tray) || tray.Empty || tray.Colour != mark.Value.StaleColour || tray.Idx != mark.Value.StaleIdx)
+                // One set by hand also ends when its roll is pulled out: what goes in next is not known.
+                if (!trays.TryGetValue(mark.Key, out tray) || !AmsCheck.MarkStands(mark.Value, tray) || (mark.Value.How == "told" && tray.Present == 0))
                     gone.Add(mark.Key);
             }
             foreach (int slot in gone) st.Marks.Remove(slot);
@@ -3565,6 +3589,30 @@ namespace HueJob
                 st.StartDone = true;
                 // A pause was asked for and may still land; it is undone when it does.
                 if (st.PausedByUs) st.ResumeWhenPaused = true;
+            }
+        }
+
+        /**
+         * Someone said the rolls the print wants are in, though the AMS has not read them:
+         * every slot that does not match but has filament in counts as holding its wanted
+         * roll, until the AMS reads a tag there or the roll is pulled out. It does not resume.
+         */
+        public void Loaded(PrinterView v)
+        {
+            if (!v.Connected) return;
+            GateState st = StateFor(v);
+            AmsCheckResult check = AmsCheck.Run(v, st.Marks);
+            if (check == null) return;
+            foreach (SlotRow row in check.Rows)
+            {
+                if (!row.CanTell) continue;
+                SwapMark mark = new SwapMark();
+                mark.Want = row.Want;
+                mark.StaleColour = row.Have.Colour;
+                mark.StaleIdx = row.Have.Idx;
+                mark.StaleEmpty = row.Have.Empty;
+                mark.How = "told";
+                st.Marks[row.Want.Slot] = mark;
             }
         }
 
@@ -3767,8 +3815,8 @@ namespace HueJob
                 TextRenderer.DrawText(g, row.Want.Name, Theme.Small, new Rectangle(94, y, half - 30, RowHeight), Theme.Fg,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 bool pulled = row.Have != null && row.Have.Present == 0;
-                string have = pulled ? "no filament in" : row.Held != null ? row.Held.Name + " (swapped, tag not read)" : AmsCheck.TrayLabel(row.Have);
-                string haveColour = pulled || row.Have == null || row.Have.Empty ? "" : row.Held != null ? row.Held.Colour : row.Have.Colour;
+                string have = pulled ? "no filament in" : row.Held != null ? row.Held.Name + (row.Told ? " (set by you)" : " (swapped, tag not read)") : AmsCheck.TrayLabel(row.Have);
+                string haveColour = pulled || row.Have == null ? "" : row.Held != null ? row.Held.Colour : row.Have.Empty ? "" : row.Have.Colour;
                 Theme.Swatch(g, new Rectangle(70 + half, y + 6, 18, 18), haveColour);
                 TextRenderer.DrawText(g, have, Theme.Small, new Rectangle(94 + half, y, half - 40, RowHeight), Theme.Fg,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
@@ -3788,9 +3836,14 @@ namespace HueJob
         readonly Label note = new Label();
         readonly Button resume = Theme.MakeButton("Confirm and resume", true);
         readonly Button stop = Theme.MakeButton("Stop the alarm only", false);
+        readonly Button loaded = Theme.MakeButton("These rolls are loaded", true);
         public event EventHandler ResumeClicked;
+        /** The rolls the print wants are in, whatever the AMS says. */
+        public event EventHandler LoadedClicked;
         public event EventHandler StopClicked;
         public string PrinterId = "";
+        /** Which buttons are offered (a control's Visible reads false until its window shows). */
+        bool canTell, canResume;
 
         public CheckForm()
         {
@@ -3810,12 +3863,14 @@ namespace HueJob
             Controls.Add(body);
             Controls.Add(table);
             Controls.Add(note);
+            Controls.Add(loaded);
             Controls.Add(resume);
             Controls.Add(stop);
+            loaded.Click += delegate { if (LoadedClicked != null) LoadedClicked(this, EventArgs.Empty); };
             resume.Click += delegate { if (ResumeClicked != null) ResumeClicked(this, EventArgs.Empty); };
             stop.Click += delegate { if (StopClicked != null) StopClicked(this, EventArgs.Empty); };
             Theme.Apply(this);
-            ClientSize = new Size(640, 300);
+            ClientSize = new Size(720, 300);
         }
 
         public void ShowAlert(Alert alert, bool activate)
@@ -3832,8 +3887,12 @@ namespace HueJob
                 : alert.CanResume && alert.Check.Phase == "pause" ? "A slot does not match yet. Pull its spool out and feed the new one in, or press Swapped, resume."
                 : alert.CanResume ? "A slot does not match the print. Swap it, or resume anyway."
                 : "A slot does not match the print. Swap it, or pause the print on the printer to get time.";
+            canTell = alert.Check != null && alert.Check.CanTell;
+            if (canTell) note.Text += "\nIf the right rolls are in and the AMS has not read them, press These rolls are loaded.";
+            loaded.Visible = canTell;
             note.ForeColor = ok ? Theme.Ok : Theme.Bad;
-            resume.Visible = alert.CanResume;
+            canResume = alert.CanResume;
+            resume.Visible = canResume;
             bool swapPause = alert.Check != null && alert.Check.Phase == "pause";
             resume.Text = alert.Check == null ? "Resume" : ok ? "Confirm and resume" : swapPause ? "Swapped, resume" : "Resume anyway";
             Theme.Flat(resume, ok);
@@ -3859,9 +3918,14 @@ namespace HueJob
             if (table.Height > 0) y = table.Bottom + 10;
             note.SetBounds(20, y, w, note.Text.Length > 0 ? Theme.Text(null, note.Text, note.Font, Color.Empty, 0, 0, w) + 4 : 0);
             y = note.Bottom + 14;
-            int buttonWidth = resume.Visible ? (w - 10) / 2 : w;
+            if (canTell)
+            {
+                loaded.SetBounds(20, y, w, 36);
+                y = loaded.Bottom + 10;
+            }
+            int buttonWidth = canResume ? (w - 10) / 2 : w;
             resume.SetBounds(20, y, buttonWidth, 36);
-            stop.SetBounds(resume.Visible ? 30 + buttonWidth : 20, y, buttonWidth, 36);
+            stop.SetBounds(canResume ? 30 + buttonWidth : 20, y, buttonWidth, 36);
             ClientSize = new Size(ClientSize.Width, y + 36 + 18);
         }
 
@@ -3887,6 +3951,8 @@ namespace HueJob
         public readonly Button PrintFile = Theme.MakeButton("Print a file", false);
         public readonly Button ReadUnread = Theme.MakeButton("Read unread slots", false);
         public readonly Button Resume = Theme.MakeButton("Confirm and resume", true);
+        /** The rolls the print wants are in, though the AMS has not read them. */
+        public readonly Button Loaded = Theme.MakeButton("These rolls are loaded", false);
         /** Nozzle heat, for pulling out stuck filament while the print is paused. */
         public readonly Button Heat220 = Theme.MakeButton("Heat nozzle 220 °C", false);
         public readonly Button Heat250 = Theme.MakeButton("Heat nozzle 250 °C", false);
@@ -3923,6 +3989,8 @@ namespace HueJob
             Remove.Size = new Size(80, 26);
             Resume.Size = new Size(210, 32);
             Resume.Visible = false;
+            Loaded.Size = new Size(210, 32);
+            Loaded.Visible = false;
             PrintFile.Size = new Size(110, 26);
             PrintFile.Visible = HelperBuild.CanControl;
             ReadUnread.Size = new Size(160, 26);
@@ -3945,6 +4013,7 @@ namespace HueJob
             Controls.Add(Remove);
             Controls.Add(PrintFile);
             Controls.Add(ReadUnread);
+            Controls.Add(Loaded);
             Controls.Add(Resume);
         }
 
@@ -3969,6 +4038,7 @@ namespace HueJob
             gate = g;
             bool paused = v != null && v.Connected && v.State == "PAUSE";
             Resume.Visible = paused && HelperBuild.CanControl;
+            Loaded.Visible = v != null && v.Connected && g != null && g.Check != null && g.Check.CanTell;
             bool heatable = HelperBuild.CanControl && v != null && v.Connected;
             Heat220.Visible = Heat250.Visible = HeatOff.Visible = heatable;
             // The AMS is not asked to read tags while it may be feeding a print.
@@ -4184,7 +4254,7 @@ namespace HueJob
                             if (tray.Loaded)
                                 using (SolidBrush mark = new SolidBrush(Theme.Accent)) g.FillRectangle(mark, tile.X, tile.Y, 3, tile.Height);
                             using (Pen border = new Pen(known ? (row.Ok ? Theme.Ok : Theme.Bad) : Theme.Line)) g.DrawRectangle(border, tile);
-                            Theme.Swatch(g, new Rectangle(tile.X + 8, tile.Y + 8, 26, 26), pulled || tray.Empty ? "" : swapped ? held.Colour : tray.Colour);
+                            Theme.Swatch(g, new Rectangle(tile.X + 8, tile.Y + 8, 26, 26), swapped ? held.Colour : pulled || tray.Empty ? "" : tray.Colour);
                             TextRenderer.DrawText(g, "SLOT " + tray.Slot, Theme.SmallBold, new Point(tile.X + 42, tile.Y + 7), Theme.Fg);
                             string line = "empty", colourName = "";
                             bool near = false;
@@ -4196,7 +4266,7 @@ namespace HueJob
                             }
                             else if (swapped)
                             {
-                                line = "swapped";
+                                line = row.Told ? "set by you" : "swapped";
                                 colourName = held.Name;
                             }
                             else if (!tray.Empty) SpoolNames.Name(tray, out line, out colourName, out near);
@@ -4236,6 +4306,7 @@ namespace HueJob
                 foreach (SlotRow row in check.Rows)
                 {
                     if (!row.Ok) y += Theme.Text(g, "Slot " + row.Want.Slot + " wants " + row.Want.Name + ": " + row.Problem, Theme.Mono, Theme.Bad, Pad, y, w) + 2;
+                    else if (row.Told) y += Theme.Text(g, "Slot " + row.Want.Slot + ": " + row.Want.Name + ", set by you (the AMS has not read it)", Theme.Mono, Theme.Dim, Pad, y, w) + 2;
                     else if (row.Swapped) y += Theme.Text(g, "Slot " + row.Want.Slot + ": swapped to " + row.Want.Name + " (the printer still shows the old spool until it reads the tag)", Theme.Mono, Theme.Dim, Pad, y, w) + 2;
                 }
                 if (gate.AutoIn >= 0) y += Theme.Text(g, "Resuming by itself in " + gate.AutoIn + " s.", Theme.Mono, Theme.Ok, Pad, y, w) + 2;
@@ -4289,10 +4360,11 @@ namespace HueJob
                 y += Heat220.Height;
             }
 
-            if (Resume.Visible)
+            if (Resume.Visible || Loaded.Visible)
             {
                 y += 10;
-                Resume.Location = new Point(Pad, y);
+                Loaded.Location = new Point(Pad, y);
+                Resume.Location = new Point(Loaded.Visible ? Loaded.Right + 8 : Pad, y);
                 y += Resume.Height;
             }
             return y + 16;
@@ -5329,6 +5401,7 @@ namespace HueJob
             tray.DoubleClick += delegate { ShowWindow(); };
 
             alarmForm.ResumeClicked += delegate { Confirm(alarmForm.PrinterId); };
+            alarmForm.LoadedClicked += delegate { RollsLoaded(alarmForm.PrinterId); };
             alarmForm.StopClicked += delegate
             {
                 alarm.Acknowledge();
@@ -5801,6 +5874,7 @@ namespace HueJob
                 card.Edit.Click += delegate { EditPrinter(chosen); };
                 card.Remove.Click += delegate { RemovePrinter(chosen); };
                 card.Resume.Click += delegate { Confirm(chosen.Id); };
+                card.Loaded.Click += delegate { RollsLoaded(chosen.Id); };
                 card.PrintFile.Click += delegate { PrintFile(chosen, null); };
                 card.FileDropped += file => PrintFile(chosen, file);
                 card.ReadTagClicked += tray =>
@@ -5844,6 +5918,15 @@ namespace HueJob
             Tick();
         }
 
+        /** Someone said the rolls a printer's print wants are in: the check counts them, and nothing resumes yet. */
+        void RollsLoaded(string printerId)
+        {
+            PrinterLink link = LinkFor(printerId);
+            if (link == null) return;
+            amsGate.Loaded(link.View());
+            Tick();
+        }
+
         void Tick()
         {
             // Resumes asked for on HueJob's Printer panel.
@@ -5851,6 +5934,11 @@ namespace HueJob
             while (commands.TryDequeue(out command))
             {
                 if (command.Value == "resume") Confirm(command.Key);
+                else if (command.Value == "loaded")
+                {
+                    PrinterLink told = LinkFor(command.Key);
+                    if (told != null) amsGate.Loaded(told.View());
+                }
                 else if (command.Value.StartsWith("heat:"))
                 {
                     int temp;
