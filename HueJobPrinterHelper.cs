@@ -37,6 +37,7 @@ using System.Reflection;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -47,8 +48,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("HueJob")]
 [assembly: AssemblyCompany("HusbandoMax")]
 [assembly: AssemblyCopyright("HusbandoMax")]
-[assembly: AssemblyVersion("1.7.14.0")]
-[assembly: AssemblyFileVersion("1.7.14.0")]
+[assembly: AssemblyVersion("1.7.15.0")]
+[assembly: AssemblyFileVersion("1.7.15.0")]
 
 namespace HueJob
 {
@@ -70,7 +71,7 @@ namespace HueJob
     /** This build's version. publish.ps1 writes it, here and in the assembly version above. */
     static class HelperVersion
     {
-        public const string Number = "1.7.14";
+        public const string Number = "1.7.15";
     }
 
     /**
@@ -227,6 +228,8 @@ namespace HueJob
         public string Ip { get; set; }
         public string Serial { get; set; }
         public string AccessCode { get; set; }
+        /** Resume by itself when the camera finds no build plate marker at the start. */
+        public bool? SkipPlate { get; set; }
     }
 
     public class SavedSettings
@@ -269,6 +272,8 @@ namespace HueJob
         public string Ip;
         public string Serial;
         public string AccessCode;
+        /** Resume by itself when the camera finds no build plate marker at the start, and sound nothing. */
+        public bool SkipPlate;
     }
 
     static class Secret
@@ -381,6 +386,7 @@ namespace HueJob
                         printer.Ip = p.Ip ?? "";
                         printer.Serial = p.Serial;
                         printer.AccessCode = Secret.Unprotect(p.AccessCode);
+                        printer.SkipPlate = p.SkipPlate == true;
                         settings.Printers.Add(printer);
                     }
                 }
@@ -429,6 +435,7 @@ namespace HueJob
                 s.Ip = p.Ip;
                 s.Serial = p.Serial;
                 s.AccessCode = Secret.Protect(p.AccessCode);
+                if (p.SkipPlate) s.SkipPlate = true;
                 saved.Printers.Add(s);
             }
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
@@ -560,6 +567,9 @@ namespace HueJob
                 state["canResume"] = HelperBuild.CanControl;
                 // This helper takes "loaded": the wanted rolls are in though the AMS has not read them.
                 state["canTell"] = true;
+                // This helper takes plateSkipOn/Off, and whether it carries on past a missing plate marker.
+                state["canSkipPlate"] = HelperBuild.CanControl;
+                if (Settings.SkipPlate && HelperBuild.CanControl) state["skipPlate"] = true;
                 if (jobName.Length > 0)
                 {
                     Dictionary<string, object> job = new Dictionary<string, object>();
@@ -2538,6 +2548,107 @@ namespace HueJob
      * Bambu publishes no full list; codes are added as prints show them. Every pause and
      * failure is written to pauses.log beside the settings, so new ones can be looked up.
      */
+    /**
+     * What Bambu's codes mean in Bambu's own words, from the lists Bambu Studio keeps on this
+     * PC (one per printer model, newer ones downloaded into %APPDATA%\BambuStudio\hms).
+     * Read once in the background; without Bambu Studio there are no words, only codes.
+     */
+    static class BambuErrors
+    {
+        static Dictionary<string, string> errors, health;
+        static int started;
+
+        public static void LoadSoon()
+        {
+            if (Interlocked.Exchange(ref started, 1) == 1) return;
+            ThreadPool.QueueUserWorkItem(delegate { Load(); });
+        }
+
+        static void Load()
+        {
+            Dictionary<string, string> e = new Dictionary<string, string>();
+            Dictionary<string, string> h = new Dictionary<string, string>();
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            List<KeyValuePair<long, Dictionary<string, object>>> lists = new List<KeyValuePair<long, Dictionary<string, object>>>();
+            foreach (string folder in new string[] {
+                Path.Combine(programs, @"Bambu Studio\resources\hms"),
+                Path.Combine(appData, @"BambuStudio\hms\local"),
+                Path.Combine(appData, @"BambuStudio\hms\cloud") })
+            {
+                try
+                {
+                    if (!Directory.Exists(folder)) continue;
+                    foreach (string file in Directory.GetFiles(folder, "hms_en_*.json"))
+                    {
+                        try
+                        {
+                            Dictionary<string, object> all = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(File.ReadAllText(file, Encoding.UTF8)) as Dictionary<string, object>;
+                            object data;
+                            if (all == null || !all.TryGetValue("data", out data) || !(data is Dictionary<string, object>)) continue;
+                            object ver;
+                            long version = all.TryGetValue("ver", out ver) ? Convert.ToInt64(ver) : 0;
+                            lists.Add(new KeyValuePair<long, Dictionary<string, object>>(version, (Dictionary<string, object>)data));
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+            // The newest list wins where two say different things.
+            lists.Sort(delegate (KeyValuePair<long, Dictionary<string, object>> a, KeyValuePair<long, Dictionary<string, object>> b) { return a.Key.CompareTo(b.Key); });
+            foreach (KeyValuePair<long, Dictionary<string, object>> list in lists)
+            {
+                Add(e, list.Value, "device_error");
+                Add(h, list.Value, "device_hms");
+            }
+            health = h;
+            errors = e;
+        }
+
+        static void Add(Dictionary<string, string> into, Dictionary<string, object> data, string part)
+        {
+            object section, en;
+            Dictionary<string, object> lang = data.TryGetValue(part, out section) ? section as Dictionary<string, object> : null;
+            object[] entries = lang != null && lang.TryGetValue("en", out en) ? en as object[] : null;
+            if (entries == null) return;
+            foreach (object item in entries)
+            {
+                Dictionary<string, object> entry = item as Dictionary<string, object>;
+                object code, intro;
+                if (entry == null || !entry.TryGetValue("ecode", out code) || !entry.TryGetValue("intro", out intro)) continue;
+                string text = Regex.Replace(Convert.ToString(intro) ?? "", @"\s+", " ").Trim();
+                if (text.Length > 0) into[(Convert.ToString(code) ?? "").ToUpperInvariant()] = text;
+            }
+        }
+
+        /** Bambu words one AMS's codes the same for every unit: name the unit (0701 is AMS B). */
+        static string NameUnit(string text, int module)
+        {
+            if (text == null || (module & 0xFF00) != 0x0700 || (module & 0xFF) > 0x0F) return text;
+            return new Regex(@"\b[Tt]he AMS\b(?! [ABCD]\b)").Replace(text, "AMS " + (char)('A' + (module & 0xFF)), 1);
+        }
+
+        /** A print_error in Bambu's words, or null. */
+        public static string Error(int error)
+        {
+            Dictionary<string, string> known = errors;
+            string text;
+            if (known == null || error <= 0 || !known.TryGetValue(error.ToString("X8"), out text)) return null;
+            return NameUnit(text, (error >> 16) & 0xFFFF);
+        }
+
+        /** A health message ("0700_2000_0002_0001") in Bambu's words, or null. */
+        public static string Health(string code)
+        {
+            Dictionary<string, string> known = health;
+            string key = (code ?? "").Replace("_", "").ToUpperInvariant();
+            string text;
+            if (known == null || key.Length != 16 || !known.TryGetValue(key, out text)) return null;
+            return NameUnit(text, Convert.ToInt32(key.Substring(0, 4), 16));
+        }
+    }
+
     static class PauseCodes
     {
         public const string WikiUrl = "https://wiki.bambulab.com/en/hms/error-code";
@@ -2554,6 +2665,12 @@ namespace HueJob
         public static bool IsFilePause(int error)
         {
             return error == 0x03008013;
+        }
+
+        /** The pause a printer makes at the start when its camera cannot find the build plate's marker. */
+        public static bool IsPlateMarker(int error)
+        {
+            return error == 0x03008006 || error == 0x0C008009;
         }
 
         /** A print stopped on purpose, from the printer, Bambu Studio or Handy. */
@@ -2578,7 +2695,10 @@ namespace HueJob
             if (error <= 0) return null;
             if (IsFilePause(error)) return "a pause in the print file";
             if (error == 0x0300400C) return "the print was cancelled";
-            if (error == 0x03008006) return "the camera could not find the build plate's marker: on a plate without one, resume (or turn off build plate detection on the printer)";
+            string bambu = BambuErrors.Error(error);
+            if (bambu != null)
+                return IsPlateMarker(error) ? bambu + " On a plate without a marker, resume, or tick Carry on when there is no plate marker for this printer" : bambu;
+            if (error == 0x03008006) return "the camera could not find the build plate's marker: on a plate without one, resume, or tick Carry on when there is no plate marker for this printer";
             int module = (error >> 16) & 0xFFFF, code = error & 0xFFFF;
             if ((module & 0xFF00) == 0x0700)
             {
@@ -2596,6 +2716,12 @@ namespace HueJob
             if (words == null && !IsFilePause(error)) words = StageReason(stage);
             if (words != null) return code.Length > 0 && !IsFilePause(error) ? words + " (code " + code + ")" : words;
             if (code.Length > 0) return "printer code " + code + ", see Bambu's list of error codes";
+            if (hms != null)
+                foreach (string health in hms)
+                {
+                    string said = BambuErrors.Health(health);
+                    if (said != null) return said + " (health message " + health + ")";
+                }
             if (hms != null && hms.Count > 0) return "health message " + hms[0] + ", see Bambu's list of error codes";
             return null;
         }
@@ -3362,6 +3488,8 @@ namespace HueJob
         public bool Ok;
         public int AutoIn = -1;
         public AmsCheckResult Check;
+        /** Stopped for a missing plate marker on a printer set to carry on: resumed from here, no alarm. */
+        public bool SkippingPlate;
     }
 
     /**
@@ -3448,7 +3576,28 @@ namespace HueJob
             }
         }
 
-        public GateState Update(PrinterView v, Settings settings, Func<string, bool> send)
+        public GateState Update(PrinterView v, Settings settings, bool skipPlate, Func<string, bool> send)
+        {
+            GateState st = UpdateCheck(v, settings, send);
+            st.SkippingPlate = false;
+            // A printer set to carry on past a missing plate marker: resume it, unless the AMS check holds
+            // the start (confirming that resumes it). Only before the first layer, where the camera looks.
+            if (skipPlate && HelperBuild.CanControl && v.Connected && v.State == "PAUSE" && PauseCodes.IsPlateMarker(v.Error)
+                && v.Layer <= 1 && !(st.Phase == "start" && st.Holding && !st.Ok))
+            {
+                st.SkippingPlate = true;
+                DateTime now = DateTime.UtcNow;
+                if ((now - st.ResumeSentAt).TotalSeconds > 15 && send("resume"))
+                {
+                    st.ResumeSentAt = now;
+                    st.ResumeLayer = v.Layer;
+                    PauseCodes.Log(string.Format("{0:yyyy-MM-dd HH:mm:ss}\t{1}\tresumed by itself: no plate marker (code {2})", DateTime.Now, v.Name, PauseCodes.Hex(v.Error)));
+                }
+            }
+            return st;
+        }
+
+        GateState UpdateCheck(PrinterView v, Settings settings, Func<string, bool> send)
         {
             GateState st = StateFor(v);
             st.Phase = "";
@@ -3676,6 +3825,11 @@ namespace HueJob
                     // Only a finish seen happening: starting next to a finished printer stays quiet.
                     if (before != null && before != "FINISH" && before != "IDLE") finished.Add(key);
                     if (!finished.Contains(key)) key = null;
+                }
+                else if (p.State == "PAUSE" && gate != null && gate.SkippingPlate)
+                {
+                    // No plate marker on a printer set to carry on: resumed from here, nothing to sound for.
+                    continue;
                 }
                 else if (gate != null && gate.Phase == "start" && gate.Holding)
                 {
@@ -4718,6 +4872,7 @@ namespace HueJob
         readonly TextBox ip = new TextBox();
         readonly TextBox serial = new TextBox();
         readonly TextBox code = new TextBox();
+        readonly CheckBox skipPlate = new CheckBox();
         public PrinterSettings Result;
         readonly PrinterSettings editing;
 
@@ -4729,7 +4884,7 @@ namespace HueJob
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(420, 300);
+            ClientSize = new Size(420, 356);
 
             Label where = new Label();
             where.Text = "On the printer's screen: Settings > Network (WLAN) shows the IP address and the LAN access code; Settings > Device shows the serial number.";
@@ -4740,22 +4895,33 @@ namespace HueJob
             AddField("Serial number", serial, 164);
             AddField(existing == null ? "LAN access code" : "LAN access code (leave empty to keep it)", code, 216);
             code.UseSystemPasswordChar = true;
+            skipPlate.Text = "Carry on when there is no plate marker";
+            skipPlate.SetBounds(12, 264, 396, 22);
+            skipPlate.Visible = HelperBuild.CanControl;
+            Controls.Add(skipPlate);
+            Label skipNote = new Label();
+            skipNote.Text = "Resumes by itself at the start, with no alarm.";
+            skipNote.SetBounds(30, 286, 378, 18);
+            skipNote.Tag = "dim";
+            skipNote.Visible = HelperBuild.CanControl;
+            Controls.Add(skipNote);
             if (existing != null)
             {
                 name.Text = existing.Name;
                 ip.Text = existing.Ip;
                 serial.Text = existing.Serial;
+                skipPlate.Checked = existing.SkipPlate;
             }
             else name.Text = "My printer";
 
             Button ok = new Button();
             ok.Text = "Save";
-            ok.SetBounds(232, 262, 84, 28);
+            ok.SetBounds(232, 318, 84, 28);
             ok.Click += delegate { Accept(); };
             Button cancel = new Button();
             cancel.Text = "Cancel";
             cancel.DialogResult = DialogResult.Cancel;
-            cancel.SetBounds(324, 262, 84, 28);
+            cancel.SetBounds(324, 318, 84, 28);
             Controls.Add(ok);
             Controls.Add(cancel);
             AcceptButton = ok;
@@ -4800,6 +4966,7 @@ namespace HueJob
             Result.Ip = address;
             Result.Serial = s;
             Result.AccessCode = access;
+            Result.SkipPlate = skipPlate.Checked;
             DialogResult = DialogResult.OK;
             Close();
         }
@@ -5939,6 +6106,16 @@ namespace HueJob
                     PrinterLink told = LinkFor(command.Key);
                     if (told != null) amsGate.Loaded(told.View());
                 }
+                else if (command.Value == "plateSkipOn" || command.Value == "plateSkipOff")
+                {
+                    bool on = command.Value == "plateSkipOn";
+                    PrinterSettings p = settings.Printers.Find(delegate (PrinterSettings x) { return x.Id == command.Key; });
+                    if (p != null && p.SkipPlate != on)
+                    {
+                        p.SkipPlate = on;
+                        Save();
+                    }
+                }
                 else if (command.Value.StartsWith("heat:"))
                 {
                     int temp;
@@ -5964,7 +6141,7 @@ namespace HueJob
             foreach (PrinterView v in views)
             {
                 PrinterLink l = byId[v.Id];
-                GateState gate = amsGate.Update(v, settings, l.Send);
+                GateState gate = amsGate.Update(v, settings, l.Settings.SkipPlate, l.Send);
                 nextGates[v.Id] = gate;
                 AmsHistory.Record(v, gate);
                 snapshots[v.Id] = AmsGate.Snapshot(gate);
@@ -6541,6 +6718,7 @@ namespace HueJob
         {
             StartArgs = args;
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+            BambuErrors.LoadSoon();
             bool first;
             string instance = "HueJobPrinterHelper.SingleInstance";
             if (Array.IndexOf(args, "--settings") >= 0) instance += "." + string.Join(" ", args).GetHashCode().ToString("x");
